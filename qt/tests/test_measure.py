@@ -78,11 +78,19 @@ def test_csv_export() -> None:
     export_csv(path, series, "cm")
     with open(path, encoding="utf-8") as f:
         rows = list(csv.reader(f))
-    h.check("header names each object's x and y in the unit",
-            rows[0] == ["frame", "time_s", "x1 (cm)", "y1 (cm)", "x2 (cm)", "y2 (cm)"], str(rows[0]))
+    h.check("header names each object's x and y in the unit, then the errors",
+            rows[0] == ["frame", "time_s", "x1 (cm)", "y1 (cm)", "x2 (cm)", "y2 (cm)",
+                        "x1_err (cm)", "y1_err (cm)", "x2_err (cm)", "y2_err (cm)", "point_err (cm)",
+                        "scale_rel_err"], str(rows[0]))
     h.check("one row per frame any object was tracked in", len(rows) == 4, str(len(rows) - 1))
     h.check("an object not tracked in a frame leaves its cells empty",
-            rows[1][4:] == ["", ""] and rows[2][2] == "1.5", str(rows[1:3]))
+            rows[1][4:6] == ["", ""] and rows[1][8:10] == ["", ""] and rows[2][2] == "1.5", str(rows[1:3]))
+    export_csv(path, series, "cm", 0.3, 0.04)
+    with open(path, encoding="utf-8") as f:
+        rows = list(csv.reader(f))
+    h.check("a position's error is the point's and the scale's, in quadrature",
+            abs(float(rows[2][6]) - math.hypot(0.3, 1.5 * 0.04)) < 1e-3 and
+            float(rows[2][10]) == 0.3 and float(rows[2][11]) == 0.04, str(rows[2]))
 
 
 if __name__ == "__main__":

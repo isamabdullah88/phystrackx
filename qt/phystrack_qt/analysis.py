@@ -25,6 +25,7 @@ import time
 import numpy as np
 from matplotlib.widgets import RangeSlider
 
+from . import settings as app_settings
 from .parent_imports import import_light
 
 fitting = import_light("core.fit")
@@ -45,8 +46,9 @@ class Fitter:
     stop as soon as a request comes. Every finished fit is kept (`cached`). `close` ends it all.
     """
 
-    def __init__(self, t, y, models: list) -> None:
+    def __init__(self, t, y, models: list, point_err: float = 0.0, scale_rel: float = 0.0) -> None:
         self.t, self.y = t, y
+        self.point_err, self.scale_rel = point_err, scale_rel   # The data's errors, in the fits' errors
         self.models = models
         self._lock = threading.Condition()
         self._job = None            # (generation, lo, hi, model): the latest request, not yet started
@@ -126,6 +128,7 @@ class Fitter:
             tp, yp = self.data(lo, hi)
             try:
                 fit = fitting.fit_model(tp, yp, model, warm=self._warm.get(model), stop=stop)
+                fit = fitting.with_measurement_errors(fit, tp, yp, self.point_err, self.scale_rel)
             except fitting.FitStopped:
                 continue
             except Exception as e:   # A fit must never take the thread down: report it instead
@@ -149,12 +152,13 @@ class FitPanel:
     the range shown (key -> FitResult, or None while it is still to come) whenever that changes.
     """
 
-    def __init__(self, figure, ax, t, y, unit: str) -> None:
+    def __init__(self, figure, ax, t, y, unit: str, point_err: float = 0.0, scale_rel: float = 0.0) -> None:
+        self.point_err, self.scale_rel = point_err, scale_rel   # In `unit`, and a fraction (see measure.py)
         order = np.argsort(t)
         self.t, self.y = np.asarray(t, dtype=float)[order], np.asarray(y, dtype=float)[order]
         self.figure, self.ax, self.unit = figure, ax, unit
         self.keys = list(fitting.MODELS)
-        self.model = fitting.DEFAULT_MODEL
+        self.model = app_settings.default_model()
         self.range = (float(self.t[0]), float(self.t[-1]))
         self.results = None
         self.slider = None
@@ -163,7 +167,7 @@ class FitPanel:
         self._reported = None   # The fits last told to on_fits
         figure.set_size_inches(12, 6)
         figure.subplots_adjust(**PLOT_BOX)   # The panel's place is kept from the start
-        self.fitter = Fitter(self.t, self.y, self.keys)
+        self.fitter = Fitter(self.t, self.y, self.keys, point_err, scale_rel)
         self.fitter.request(*self.range, self.model)
         self._timer = figure.canvas.new_timer(interval=30)   # Brings finished fits to the UI thread
         self._timer.add_callback(self._check)
@@ -241,6 +245,9 @@ class FitPanel:
             out.update(r2=round(fit.r2, 4), T=float(f"{period:.4g}"), dT=float(f"{perr:.2g}"))
             if drop.ok:
                 out["drop"] = float(f"{drop.drop:.4g}")
+                error = fitting.drop_error(drop, self.point_err, self.scale_rel)
+                if error > 0:
+                    out["ddrop"] = float(f"{error:.2g}")
         elif fit is not None:
             out["error"] = fit.message
         else:
@@ -294,7 +301,8 @@ class FitPanel:
         else:
             self.drop_marks.set_data([], [])
         period, perr, source = fitting.best_period(fit, peaks)
-        self._shown = summary_text(fit, peaks, period, perr, source, self.unit, drop)
+        self._shown = summary_text(fit, peaks, period, perr, source, self.unit, drop,
+                                   self.point_err, self.scale_rel)
         self.results.set_text(self._shown)
         self.figure.canvas.draw_idle()
 
@@ -307,18 +315,20 @@ def drop_low(t, y):
     return (abs(float(d.drop)), float(d.t_low), float(d.t_high)) if d.ok else None
 
 
-def attach_fit(figure, ax, t, y, unit: str):
+def attach_fit(figure, ax, t, y, unit: str, point_err: float = 0.0, scale_rel: float = 0.0):
     """The fit panel for a plot of y against t (see FitPanel), or None if there is too little data
     to fit."""
     t = np.asarray(t, dtype=float)
     if len(t) < 2 or np.min(t) == np.max(t):
         return None
-    return FitPanel(figure, ax, t, y, unit)
+    return FitPanel(figure, ax, t, y, unit, point_err, scale_rel)
 
 
-def summary_text(fit, peaks, period, perr, source, unit: str = "", drop=None) -> str:
+def summary_text(fit, peaks, period, perr, source, unit: str = "", drop=None,
+                 point_err: float = 0.0, scale_rel: float = 0.0) -> str:
     """The results panel's text: the fit's parameters, the period estimates, and the initial drop.
-    Amplitude, offset and drop are in `unit`."""
+    Amplitude, offset and drop are in `unit`. `point_err` and `scale_rel` (the points' random error
+    and the scale's relative one) give the drop's error, and are said at the end."""
     lines = []
     u = f" {unit}" if unit else ""
     if fit.ok:
@@ -337,8 +347,13 @@ def summary_text(fit, peaks, period, perr, source, unit: str = "", drop=None) ->
         lines.append(f"Best T = {period:.4g} ± {perr:.2g} s  [{source}]")
     if drop is not None:
         if drop.ok:
-            lines.append(f"Initial drop = {drop.drop:.4g}{u} in {drop.duration:.4g} s")
+            error = fitting.drop_error(drop, point_err, scale_rel)
+            plus = f" ± {error:.2g}" if error > 0 else ""
+            lines.append(f"Initial drop = {drop.drop:.4g}{plus}{u} in {drop.duration:.4g} s")
             lines.append(f"  (high at {drop.t_high:.3g} s, low at {drop.t_low:.3g} s)")
         else:
             lines.append(f"Initial drop: {drop.message}")
+    if point_err > 0 or scale_rel > 0:
+        lines.append(f"Errors include: point ±{point_err:.2g}{u},")
+        lines.append(f"  length scale ±{100 * scale_rel:.2g}%")
     return "\n".join(lines)

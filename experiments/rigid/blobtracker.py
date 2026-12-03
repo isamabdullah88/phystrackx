@@ -36,7 +36,7 @@ from dataclasses import asdict, dataclass, fields
 import cv2
 import numpy as np
 
-from core import PixelRect
+from core import PixelRect, threads
 
 
 @dataclass
@@ -95,6 +95,12 @@ class BlobSettings:
     # centre and the blob's on the first frame is kept and added to every position (up to half a
     # radius; for fixed lighting)
     selection_offset: bool = False
+    # Motion blur: where the predicted speed smears the ball by blur_min_px or more while the shutter is
+    # open (blur_shutter: the share of each frame), its picture is also compared smeared by that
+    # much, and is not learned from that frame
+    blur_correction: bool = False
+    blur_shutter: float = 0.5
+    blur_min_px: float = 2.0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -110,8 +116,8 @@ class BlobSettings:
 def _contrast_feature(win, r, s):
     """How much each pixel differs from its surroundings (bright and dark parts both count),
     blurred so a shiny ball, bright above and dark below its middle, is one peak at its centre."""
-    contrast = np.abs(win - cv2.GaussianBlur(win, (0, 0), s.surround * r))
-    return cv2.GaussianBlur(contrast, (0, 0), max(1.0, s.spread * r))
+    contrast = np.abs(win - threads.gaussian(win, s.surround * r))
+    return threads.gaussian(contrast, max(1.0, s.spread * r))
 
 
 def _dog_feature(win, r, s):
@@ -239,6 +245,7 @@ class BlobTracker:
         self.offset = np.zeros(2)     # Added to the blob's centre (selection_offset)
         self.background = None        # The clip's still background (grey float32), set before initialize_tracker
         self._score = 0.0
+        self.smear = None             # The ball's move while the shutter is open on this frame (blur_correction)
 
     def initialize_tracker(self, frame, rect: PixelRect, outline=None) -> None:
         """Starts on the object in `rect` on `frame`. With an `outline` of it (a polygon of (x, y)
@@ -290,6 +297,9 @@ class BlobTracker:
         self.P = self.F @ self.P @ self.F.T + self.Q
         pred = self.x[:2].copy()
         speed = float(np.hypot(*self.x[2:4]))
+        blurred = s.blur_correction and s.blur_shutter * speed >= s.blur_min_px
+        # No longer than the ball: a wild prediction must not smear the picture into nothing
+        self.smear = self.x[2:4] * min(s.blur_shutter, 2 * self.r / speed) if blurred else None
         S = self.H @ self.P @ self.H.T + np.eye(2) * s.noise ** 2
         sigma = float(np.sqrt(np.linalg.eigvalsh(S).max()))
         reach = min(s.gate * sigma + self.r, s.max_reach * self.r + speed)
@@ -329,7 +339,7 @@ class BlobTracker:
             if mass is not None:
                 self.mass = mass if self.mass is None else (1 - s.learn_mass) * self.mass + s.learn_mass * mass
             patch = self._patch(gray, best)
-            if patch is not None and (self.ref is None or match > s.learn_above
+            if patch is not None and not blurred and (self.ref is None or match > s.learn_above
                                       or self.found_count < s.learn_first):
                 self.ref = patch if self.ref is None else (
                     (1 - s.learn_picture) * self.ref + s.learn_picture * patch)
@@ -348,7 +358,8 @@ class BlobTracker:
         its mass is from the ball's. Within `near` of the prediction a weak likeness is enough;
         farther out it must clearly look like the ball (at least `least`, if given)."""
         s = self.s
-        cands = [(x, y, mass) for x, y, mass in self._blobs(gray, around, reach)]
+        blobs = threads.submit(self._blobs, gray, around, reach)   # Beside the picture match below
+        matched = []
         if near > 0:  # Not in the wide search: a picture match far away is too easily something else
             peak = self._template_peak(gray, pred, min(reach, max(self.r, s.template_reach * reach)))
             if peak is not None:
@@ -357,7 +368,8 @@ class BlobTracker:
                 # edge), so its blob mass must also be close to the ball's
                 lo, hi = s.template_mass
                 if self.mass is None or lo * self.mass <= mass <= hi * self.mass:
-                    cands.append((peak[0], peak[1], mass))
+                    matched.append((peak[0], peak[1], mass))
+        cands = [(x, y, mass) for x, y, mass in blobs.result()] + matched
         best, best_cost = None, np.inf
         for x, y, mass in cands:
             if np.hypot(x - around[0], y - around[1]) > reach:
@@ -455,7 +467,19 @@ class BlobTracker:
         area = gray[cy - k:cy + k + 1, cx - k:cx + k + 1].astype(np.float32)
         if _std(area) < self.s.flat or _std(self.ref) < self.s.flat:
             return 0.0  # A flat patch matches anything: it says nothing
-        return float(cv2.matchTemplate(area, self.ref, cv2.TM_CCOEFF_NORMED).max())
+        best = float(cv2.matchTemplate(area, self.ref, cv2.TM_CCOEFF_NORMED).max())
+        smeared = self._smeared_ref()
+        if smeared is not None:
+            best = max(best, float(cv2.matchTemplate(area, smeared, cv2.TM_CCOEFF_NORMED).max()))
+        return best
+
+    def _smeared_ref(self) -> np.ndarray | None:
+        """The ball's picture as this frame's motion blur smears it (None without, or once flat)."""
+        if self.smear is None or self.ref is None:
+            return None
+        from experiments.rigid.ringfit import smear_kernel
+        smeared = cv2.filter2D(self.ref, -1, smear_kernel(*self.smear), borderType=cv2.BORDER_REPLICATE)
+        return smeared if _std(smeared) >= self.s.flat else None
 
     def _template_peak(self, gray, around, reach):
         """Where the ball's picture matches best within `reach` of `around`, if it matches well."""
@@ -468,8 +492,13 @@ class BlobTracker:
         x1, y1 = min(w, int(around[0] + reach) + k + 1), min(h, int(around[1] + reach) + k + 1)
         if x1 - x0 <= 2 * k + 1 or y1 - y0 <= 2 * k + 1:
             return None
-        res = cv2.matchTemplate(gray[y0:y1, x0:x1].astype(np.float32), self.ref, cv2.TM_CCOEFF_NORMED)
-        _, score, _, (px, py) = cv2.minMaxLoc(res)
+        area = gray[y0:y1, x0:x1].astype(np.float32)
+        _, score, _, (px, py) = cv2.minMaxLoc(cv2.matchTemplate(area, self.ref, cv2.TM_CCOEFF_NORMED))
+        smeared = self._smeared_ref()
+        if smeared is not None:
+            _, other, _, at = cv2.minMaxLoc(cv2.matchTemplate(area, smeared, cv2.TM_CCOEFF_NORMED))
+            if other > score:
+                score, (px, py) = other, at
         if score < s.template_score:
             return None
         return x0 + px + k, y0 + py + k

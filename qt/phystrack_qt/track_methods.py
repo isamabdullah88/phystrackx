@@ -20,12 +20,15 @@ Options (blob and whole-clip methods):
   smears them; this moves every position to the centre of the ball's round outline (the parent's
   experiments/rigid/ringfit.py; 2.2 px off before, 0.2 px after on Air Trial 2), and keeps the
   selection's offset where the outline is not clear.
+- blur: a fast ball is smeared along its path while the shutter is open; on the frames where that is
+  long enough to matter, its smeared outline (and picture) is looked for instead. Two numbers go with
+  it (NUMBERS). It works through the centre option, which it turns on.
 """
 
 from dataclasses import dataclass, field
 
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QGroupBox,
-                               QLabel, QRadioButton, QVBoxLayout)
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QGroupBox,
+                               QHBoxLayout, QLabel, QRadioButton, QVBoxLayout)
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,35 @@ OPTIONS = {
     "centre": ("Find the centre from the ball's round edge",
                "A shiny ball's highlights, smeared when it moves fast, pull the found centre aside by a "
                "few pixels; this fits a circle to the ball's outline on every frame instead."),
+    "blur": ("Correct for motion blur",
+             "A fast ball is smeared along its path, and the selection drifts off it. Where the ball is fast "
+             "enough, this looks for its smeared outline, whose middle is where the ball was halfway through "
+             "the exposure. It includes finding the centre from the round edge."),
+}
+
+
+@dataclass(frozen=True)
+class Number:
+    option: str          # The option it belongs to (shown on only with it)
+    label: str
+    tip: str
+    setting: str         # The engine's name for it
+    default: float
+    low: float
+    high: float
+    step: float
+
+
+NUMBERS = {
+    "blur_shutter": Number("blur", "Shutter open (share of each frame)",
+                           "How long the camera's shutter is open, as a share of the time between frames: exposure "
+                           "time times frame rate. 0.5 is usual; in dim light a phone's is nearer 1. If the "
+                           "selection trails or leads the smear, change this first.",
+                           "blur_shutter", 0.5, 0.05, 1.0, 0.05),
+    "blur_min_px": Number("blur", "Correct smears longer than (px)",
+                          "Frames where the ball moves less than this while the shutter is open are tracked "
+                          "as usual. Lower corrects slower motion too; higher only the fastest.",
+                          "blur_min_px", 2.0, 0.5, 50.0, 0.5),
 }
 
 METHODS = [
@@ -54,16 +86,16 @@ METHODS = [
            "Reads the clip, finds candidates in every frame, and picks the path that fits the motion "
            "over the whole clip. Gets through covers, look-alikes and dirty lenses. Slower; the path "
            "shown while it reads is its best so far, and can still change.",
-           "offline", False, ("background", "physics", "centre"),
+           "offline", False, ("background", "physics", "centre", "blur"),
            {"background": True, "physics": True, "centre": True}),
     Method("blob_background", "Blob tracker with still background (live)",
            "Follows the ball frame by frame as a round blob, after taking away what does not move. "
            "Fast, and best on real footage so far; can lose the ball behind a long cover.",
-           "blob", True, ("background", "physics", "centre"),
+           "blob", True, ("background", "physics", "centre", "blur"),
            {"background": True, "physics": False, "centre": True}),
     Method("blob", "Blob tracker (live)",
            "The same, on the picture as it is. For a moving camera.",
-           "blob", True, ("physics", "centre"), {"physics": False, "centre": True}),
+           "blob", True, ("physics", "centre", "blur"), {"physics": False, "centre": True}),
     Method("nanotrack", "NanoTrack neural model (live)",
            "A small neural network that follows any object's look (not only balls). The method used "
            "so far; it struggles with small shiny balls, dirt and covers.",
@@ -81,10 +113,17 @@ def engine_settings(method: Method, options: dict) -> dict:
         values["background_mix"] = 1.0
     if on.get("physics"):
         values["physics"] = True
-    if on.get("centre"):
+    if on.get("blur"):
+        values["blur_correction"] = True
+        for name, number in NUMBERS.items():
+            values[number.setting] = float(options.get(name, number.default))
+    if on.get("centre") or on.get("blur"):
         values["selection_offset"] = True
         values["ring_centre"] = True
     return values
+
+
+WIDTH = 480   # Of the Track dialog, px
 
 
 class TrackDialog(QDialog):
@@ -110,24 +149,43 @@ class TrackDialog(QDialog):
             layout.addWidget(about)
         box = QGroupBox("Options")
         inner = QVBoxLayout(box)
-        self.checks = {}
+        self.checks, self.numbers = {}, {}
         for key, (label, tip) in OPTIONS.items():
             check = QCheckBox(label)
             check.setToolTip(tip)
             check.toggled.connect(lambda on, k=key: self._set(k, on))
             self.checks[key] = check
             inner.addWidget(check)
+            for name, number in NUMBERS.items():
+                if number.option == key:
+                    row = QHBoxLayout()
+                    row.setContentsMargins(24, 0, 0, 0)
+                    text = QLabel(number.label)
+                    spin = QDoubleSpinBox()
+                    spin.setRange(number.low, number.high)
+                    spin.setSingleStep(number.step)
+                    spin.setDecimals(2 if number.step < 0.1 else 1)
+                    for widget in (text, spin):
+                        widget.setToolTip(number.tip)
+                    spin.valueChanged.connect(lambda value, k=name: self._set(k, value))
+                    row.addWidget(text, 1)
+                    row.addWidget(spin)
+                    inner.addLayout(row)
+                    self.numbers[name] = spin
         layout.addWidget(box)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         self.track_btn = buttons.addButton("Track", QDialogButtonBox.ButtonRole.AcceptRole)
-        self.track_btn.setDefault(True)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        self.track_btn.setDefault(True)   # Once it is in the dialog: before, Enter pressed Cancel
         for key, radio in self.radios.items():
             radio.toggled.connect(lambda on, k=key: on and self._choose(k))
         self.radios.get(method, self.radios[DEFAULT]).setChecked(True)
         self._choose(self.method)
+        # Its whole height: left to itself, Qt stops at two thirds of the screen and squashes the options
+        self.setMinimumWidth(WIDTH)
+        self.resize(WIDTH, layout.heightForWidth(WIDTH))
 
     @property
     def method(self) -> str:
@@ -136,8 +194,13 @@ class TrackDialog(QDialog):
                 return key
         return DEFAULT
 
-    def _set(self, key: str, on: bool) -> None:
+    def _set(self, key: str, on) -> None:
         self.options.setdefault(self.method, {})[key] = on
+        self._enable_numbers()
+
+    def _enable_numbers(self) -> None:
+        for name, spin in self.numbers.items():
+            spin.setEnabled(self.checks[NUMBERS[name].option].isChecked())
 
     def _choose(self, key: str) -> None:
         """Shows the options that apply to the method, set as last chosen for it (or its defaults)."""
@@ -148,8 +211,15 @@ class TrackDialog(QDialog):
             check.setEnabled(name in m.options)
             check.setChecked(name in m.options and chosen.get(name, m.defaults.get(name, False)))
             check.blockSignals(False)
+        for name, spin in self.numbers.items():
+            spin.blockSignals(True)
+            spin.setValue(chosen.get(name, NUMBERS[name].default))
+            spin.blockSignals(False)
+        self._enable_numbers()
 
     def chosen(self) -> tuple[str, dict]:
         """(method key, its options) as picked."""
         m = BY_KEY[self.method]
-        return m.key, {k: self.checks[k].isChecked() for k in m.options}
+        options = {k: self.checks[k].isChecked() for k in m.options}
+        options.update({k: round(spin.value(), 3) for k, spin in self.numbers.items() if options.get(NUMBERS[k].option)})
+        return m.key, options

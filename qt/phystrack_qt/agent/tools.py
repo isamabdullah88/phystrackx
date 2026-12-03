@@ -196,7 +196,7 @@ def tool_state(win):
     if win.ruler is not None:
         r = win.ruler
         s["ruler"] = _r({"p1": [r.p1.x(), r.p1.y()], "p2": [r.p2.x(), r.p2.y()], "px": r.px_length(),
-                         "len": r.real_length, "unit": r.unit or None})
+                         "len": r.real_length, "err": r.real_length_err or None, "unit": r.unit or None})
     if win.axes is not None:
         p = win.axes.pos()
         s["axes"] = _r({"x": p.x(), "y": p.y(), "rot": win.axes.rotation()}, 2)
@@ -638,7 +638,7 @@ def tool_trim(win, start: int, end: int):
 
 
 @_tool("ruler")
-def tool_ruler(win, p1=None, p2=None, length=None, unit=None, auto=False):
+def tool_ruler(win, p1=None, p2=None, length=None, unit=None, auto=False, err=None):
     _video(win)
     if win.ruler is None:
         if p1 is None or p2 is None:
@@ -664,10 +664,12 @@ def tool_ruler(win, p1=None, p2=None, length=None, unit=None, auto=False):
             parse_length(f"{length} {unit or win.ruler.unit}")
         except ValueError as e:
             raise ToolError(str(e)) from None
-        win.ruler.set_length(float(length), unit or win.ruler.unit)
+        if err is not None and not float(err) >= 0:
+            raise ToolError("err (the length's uncertainty) must not be negative")
+        win.ruler.set_length(float(length), unit or win.ruler.unit, float(err or 0.0))
     r = win.ruler
     return _r({"p1": [r.p1.x(), r.p1.y()], "p2": [r.p2.x(), r.p2.y()], "px": r.px_length(),
-               "len": r.real_length, "unit": r.unit or None}) | {"ev": _ev(win)}
+               "len": r.real_length, "err": r.real_length_err or None, "unit": r.unit or None}) | {"ev": _ev(win)}
 
 
 @_tool("axes")

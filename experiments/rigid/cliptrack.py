@@ -19,13 +19,13 @@ No GUI here. Author: Isam Balghari
 
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
 
-from core import PixelRect
+from core import PixelRect, threads
 
 LOST, MEASURED, FILLED = 0, 1, 2
 _run = threading.local()   # The running track_frames' progress callback, per thread (see track_frames)
@@ -72,7 +72,8 @@ def track_frames(frames, rect: PixelRect, engine: str = "blob", settings: dict |
     partial(centre, status) with the best path so far while the whole-clip engine reads (a few
     times a second). With the setting "ring_centre" true, each position is moved to the centre of
     the ball's round outline at the end (ringfit.py: a shiny ball's highlights, smeared by motion
-    blur, pull a blob centre aside)."""
+    blur, pull a blob centre aside), and with "blur_correction" true, for the smear itself on the
+    frames where the ball moves fast ("blur_shutter", "blur_min_px": ringfit.blur_settings)."""
     _run.progress, _run.partial = progress, partial
     values = settings or {}
     ring = bool(values.get("ring_centre"))
@@ -90,11 +91,11 @@ def track_frames(frames, rect: PixelRect, engine: str = "blob", settings: dict |
     else:
         raise ValueError(f"unknown tracking engine: {engine}")
     if ring and out.stopped_at is None:
-        from experiments.rigid.ringfit import ring_refine
+        from experiments.rigid.ringfit import blur_settings, ring_refine
         start = time.process_time()
         _stage(RING_FROM, 1.0, "Finding the centres")
         out.centre, _, _ = ring_refine(frames, out.centre, out.status, _radius(sel), out.background,
-                                       MEASURED, _tick)
+                                       MEASURED, _tick, blur_settings(values), LOST)
         out.ms_per_frame += 1000 * (time.process_time() - start) / max(1, len(frames) - 1)
     if values.get("physics"):
         from experiments.rigid.physics import PhysicsSettings, refine
@@ -382,17 +383,12 @@ class _Linker:
         at by the time budget, or None."""
         partial = getattr(_run, "partial", None)
         shown = time.perf_counter()
-        # Two stages: a helper thread reads frame t + 1 and finds its peaks (OpenCV work, which
-        # runs alongside) while this one takes frame t's online sighting, likeness and path step
-        pool = ThreadPoolExecutor(1)
-        try:
-            ahead = pool.submit(self._prepare, 1) if self.n > 1 else None
-            for t in range(1, self.n):
+        # Helper threads read the next frames and find their peaks (OpenCV work, which runs
+        # alongside) while this one takes frame t's online sighting, likeness and path step
+        with closing(threads.ahead(self.frames, range(1, self.n), self._prepare)) as prepared:
+            for t, (gray, found, image) in prepared:
                 _tick(t, self.n)
-                frame, found, image = ahead.result()
-                if t + 1 < self.n:
-                    ahead = pool.submit(self._prepare, t + 1)
-                self.add_frame(t, frame, found, image)
+                self.add_frame(t, gray, found, image)
                 if partial is not None and time.perf_counter() - shown >= PARTIAL_INTERVAL:
                     shown = time.perf_counter()
                     centre, status = self.path(t)
@@ -400,22 +396,19 @@ class _Linker:
                 if budget and t >= 10 and 1000 * (time.process_time() - start) / t > budget:
                     return t
             return None
-        finally:
-            pool.shutdown(wait=True, cancel_futures=True)
 
-    def _prepare(self, t):
-        """Frame t and its strongest peaks (the part of a frame's work that needs no state)."""
-        frame = np.asarray(self.frames[t])
-        image = _Frame(frame, self.small_bg, self.r, self.s, self.scale)
-        return frame, image.peaks(self.L.candidates, self.L.floor), image
+    def _prepare(self, _t, frame):
+        """A frame in grey and its strongest peaks (the part of a frame's work that needs no state)."""
+        gray = self.online._gray(frame)
+        image = _Frame(gray, self.small_bg, self.r, self.s, self.scale)
+        return gray, image.peaks(self.L.candidates, self.L.floor), image
 
-    def add_frame(self, t, frame, found, image):
-        s, L, online, r = self.s, self.L, self.online, self.r
-        gray = online._gray(frame)
+    def add_frame(self, t, gray, found, image):
+        L, online, r = self.L, self.online, self.r
         pos, mass, bonus = list(found[:, :2]), list(found[:, 2]), [0.0] * len(found)
         ok = False
         if L.online:
-            ok, _ = online.update_tracker(frame)
+            ok, _ = online.update_tracker(gray)
             if ok:
                 c = np.array(online.centre) - online.offset
                 keep = [i for i, p in enumerate(pos) if np.hypot(*(p - c)) > r]  # The sighting replaces peaks on it
@@ -484,28 +477,32 @@ class _Linker:
         cut = background[y0:y1, x0:x1]
         small = _shrink(cut, self.scale)
         self.online.background = background
+        self.online.smear = None   # It is the last frame's, not these frames'
         shown = time.perf_counter()
-        for t in range(1, len(self.P)):
-            _tick(t, self.n)
-            frame = np.asarray(self.frames[t])
-            pos, keep = self.P[t], ~self.O[t]
-            inside = keep & (pos[:, 0] >= x0) & (pos[:, 0] < x1) & (pos[:, 1] >= y0) & (pos[:, 1] < y1)
-            image = _Frame(frame, small, self.r, self.s, self.scale, box=box)
-            found = image.peaks(self.L.candidates, self.L.floor)
-            if len(found):
-                gray = self.online._gray(frame)
-                likeness, cost = self._costs(gray, found[:, :2], found[:, 2], np.zeros(len(found)))
-            else:
-                likeness, cost = np.zeros(0), np.zeros(0)
-            stay = ~inside
-            self.P[t] = np.concatenate([pos[stay], found[:, :2]])
-            self.U[t] = np.concatenate([self.U[t][stay], cost])
-            self.M[t] = np.concatenate([self.M[t][stay], likeness])
-            self.O[t] = np.concatenate([self.O[t][stay], np.zeros(len(found), bool)])
-            self._step(t)
-            if partial is not None and time.perf_counter() - shown >= PARTIAL_INTERVAL:
-                shown = time.perf_counter()
-                partial(*self.path(t))
+
+        def peaks(_t, frame):
+            gray = self.online._gray(frame)
+            return gray, _Frame(gray, small, self.r, self.s, self.scale, box=box).peaks(
+                self.L.candidates, self.L.floor)
+
+        with closing(threads.ahead(self.frames, range(1, len(self.P)), peaks)) as prepared:
+            for t, (gray, found) in prepared:
+                _tick(t, self.n)
+                pos, keep = self.P[t], ~self.O[t]
+                inside = keep & (pos[:, 0] >= x0) & (pos[:, 0] < x1) & (pos[:, 1] >= y0) & (pos[:, 1] < y1)
+                if len(found):
+                    likeness, cost = self._costs(gray, found[:, :2], found[:, 2], np.zeros(len(found)))
+                else:
+                    likeness, cost = np.zeros(0), np.zeros(0)
+                stay = ~inside
+                self.P[t] = np.concatenate([pos[stay], found[:, :2]])
+                self.U[t] = np.concatenate([self.U[t][stay], cost])
+                self.M[t] = np.concatenate([self.M[t][stay], likeness])
+                self.O[t] = np.concatenate([self.O[t][stay], np.zeros(len(found), bool)])
+                self._step(t)
+                if partial is not None and time.perf_counter() - shown >= PARTIAL_INTERVAL:
+                    shown = time.perf_counter()
+                    partial(*self.path(t))
 
     def path(self, upto, refine=False):
         """The cheapest path over frames 0..upto (frames after it count as missed): (centre,

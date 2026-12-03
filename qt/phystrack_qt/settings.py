@@ -10,6 +10,7 @@ new value.
 import json
 import logging
 import os
+import re
 
 from PySide6.QtCore import QObject, Signal
 
@@ -19,8 +20,23 @@ DEFAULTS = {
     "show_reasoning": False,   # The assistant docks show a thinking model's reasoning
     "max_tokens": 400,         # The longest reply the assistant's model may write, reasoning included
     "retry_context_limit": True,  # Retry once with a compact current-request prompt on input overflow
+    "ruler_opacity": 8,        # Percent: the dark bar beside the ruler's white line
+    # How the overlays look (the Display page). Opacities in percent; "auto" is each object's own colour
+    "ruler_line_opacity": 100, "ruler_color": "#ffffff",
+    "axes_opacity": 100, "axis_x_color": "#ff4d4d", "axis_y_color": "#4dff88",
+    "trail_opacity": 100, "trail_color": "auto",
+    "object_opacity": 100, "object_color": "auto",
+    "upscale": 0,              # Samples per screen pixel the overlays are drawn with (0: off; UPSCALES)
+    "point_error_px": 0.5,     # Picture pixels: the random error of every tracked point, per axis
+    "default_fit": "auto",     # The model a plot shows first ("auto" or a key of core.fit.MODELS)
+    "max_threads": os.cpu_count() or 1,   # The most threads tracking may use
+    "keybinds": {},            # The keys the user changed: keybinds.py id -> key ("": none)
 }
 MAX_TOKENS_RANGE = (100, 32768)
+LOOKS = tuple(k for k in DEFAULTS if k.endswith(("_opacity", "_color")))
+UPSCALES = (0, 2, 4, 8)
+CPU_COUNT = os.cpu_count() or 1
+POINT_ERROR_MAX = 50.0
 
 
 def settings_file() -> str:
@@ -32,7 +48,30 @@ def _valid(key: str, value) -> bool:
     if key == "max_tokens":
         return isinstance(value, int) and not isinstance(value, bool) and \
             MAX_TOKENS_RANGE[0] <= value <= MAX_TOKENS_RANGE[1]
+    number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    if key.endswith("_color"):
+        return isinstance(value, str) and (value == DEFAULTS[key] or bool(re.fullmatch("#[0-9a-f]{6}", value)))
+    if key.endswith("_opacity"):
+        return isinstance(value, int) and number and 0 <= value <= 100
+    if key == "upscale":
+        return isinstance(value, int) and number and value in UPSCALES
+    if key == "max_threads":
+        return isinstance(value, int) and number and 1 <= value <= CPU_COUNT
+    if key == "point_error_px":
+        return number and 0 <= value <= POINT_ERROR_MAX
+    if key == "keybinds":
+        return isinstance(value, dict) and all(isinstance(x, str) for pair in value.items() for x in pair)
+    if key == "default_fit":
+        return isinstance(value, str)   # Checked against core.fit's models where used (scipy loads late)
     return isinstance(value, type(DEFAULTS[key]))
+
+
+def default_model() -> str:
+    """The fit model a plot starts with: the one picked in the Settings, or the app's own choice."""
+    from .parent_imports import import_light
+    fitting = import_light("core.fit")   # Here: it loads scipy, which the app's start must not wait for
+    chosen = shared().get("default_fit")
+    return chosen if chosen in fitting.MODELS else fitting.DEFAULT_MODEL
 
 
 class Settings(QObject):

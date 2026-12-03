@@ -20,14 +20,16 @@ class VideoReader:
     Provides basic methods for frame reading and seeking.
     """
 
-    def __init__(self, videopath: str) -> None:
+    def __init__(self, videopath: str, threads: Optional[int] = None) -> None:
         """
         Initialize the video reader.
 
         Args:
             videopath: Path to the video file.
+            threads: The most threads the decoder may use (None: its own choice).
         """
-        self._reader = cv2.VideoCapture(videopath, cv2.CAP_FFMPEG)
+        options = [] if threads is None else [cv2.CAP_PROP_N_THREADS, int(threads)]
+        self._reader = cv2.VideoCapture(videopath, cv2.CAP_FFMPEG, options)
         self._idx = 0
         self._start_idx = 0
         self._next: Optional[int] = 0  # Frame the next plain read returns (None if unknown)

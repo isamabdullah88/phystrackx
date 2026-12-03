@@ -4,6 +4,10 @@ from a source checkout with `python run.py`. See qt/README.md."""
 import os
 import sys
 
+# numpy's linear algebra (OpenBLAS) reads this as it loads. Its matrices here are tiny, so more threads
+# only spin: 0.7 of a core during a track, for no speed, whatever the Settings' thread limit
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 
 def _packages_folder() -> str:
     """The folder holding the repo's core, media, experiments and filters packages: the repo root in a

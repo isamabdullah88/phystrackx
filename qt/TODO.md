@@ -27,6 +27,15 @@ match the Tk app:
 Auto Ruler is in item 2 because it is the ruler's own snap: the logic is the parent's
 `core/autoruler.py`, which is why it was not one of the five.
 
+## Errors, point deletion, follow, blur (done, `tests/test_features.py`)
+- [x] Ruler length with its uncertainty, point error, both in plots, fits and CSV
+- [x] Delete Point, Undo and Redo; Follow, trail, sidebar; 200 and 300 % speed
+- [x] Settings: ruler opacity, point error, default fit, threads, and every key (Keys page)
+- [x] Sidebar collapsed by dragging its edge; opacity and colour of every overlay (Display page)
+- [x] Mark Point, clicking through the frames; Track never starts from a deleted point's old box
+- [x] Upscaled rendering of the overlays, if turned on (Display page)
+- [x] Motion blur option. [ ] Not yet checked on real footage (AR Water 1034 Trial 1 is the trial to try)
+
 ## Axes
 - [x] The axis lines run across the whole picture; the arrow tips, labels and rotate handle sit
   at the axes' length.
@@ -153,7 +162,7 @@ Auto Ruler is in item 2 because it is the ruler's own snap: the logic is the par
 - [ ] Filters (contrast and the rest) before tracking.
 - [ ] Tracker choice (NanoTrack, or the blob tracker once it is checked on real footage).
 - [ ] Assist (Segment Anything re-finds the object on hard frames).
-- [ ] Undo and redo for edits.
+- [x] Undo and redo for edits (Edit menu; `tests/test_features.py`).
 
 ## Other Tk features (not started)
 - [ ] Geometry plugins (triangle, line, arc, point).

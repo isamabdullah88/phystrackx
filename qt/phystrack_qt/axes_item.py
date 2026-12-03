@@ -16,8 +16,8 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QPainterPath, Q
                            QPen)
 from PySide6.QtWidgets import QGraphicsEllipseItem, QGraphicsItem, QGraphicsObject
 
-X_COLOR = QColor("#ff4d4d")
-Y_COLOR = QColor("#4dff88")
+from . import settings as app_settings
+
 OUTLINE = QColor("black")  # Behind every line, label and knob, so they stand out from the video
 GRAB_WIDTH = 14  # Frame pixels either side of a line that pick it up
 
@@ -50,9 +50,24 @@ class AxesItem(QGraphicsObject):
         self.setCursor(Qt.CursorShape.SizeAllCursor)
         # The x knob turns the x axis to the pointer; the y knob turns the y axis to it (y is x turned
         # 90 degrees counter-clockwise on screen, so its knob adds 90)
-        self.handle = _RotateHandle(self, QPointF(length, 0), X_COLOR, turn=0.0)
-        self.y_handle = _RotateHandle(self, QPointF(0, -length), Y_COLOR, turn=90.0)
+        self.handle = _RotateHandle(self, QPointF(length, 0), turn=0.0)
+        self.y_handle = _RotateHandle(self, QPointF(0, -length), turn=90.0)
         self._before_snap: tuple[QPointF, float] | None = None  # Origin and rotation before Auto Axis
+        app_settings.shared().changed.connect(self._setting_changed)
+        self._restyle()
+
+    def _setting_changed(self, key: str) -> None:
+        if key in ("axes_opacity", "axis_x_color", "axis_y_color"):
+            self._restyle()
+
+    def _restyle(self) -> None:
+        """The colours and opacity of the Settings (the knobs are children, so they fade too)."""
+        look = app_settings.shared()
+        self.x_color, self.y_color = QColor(look.get("axis_x_color")), QColor(look.get("axis_y_color"))
+        self.handle.setBrush(QBrush(self.x_color))
+        self.y_handle.setBrush(QBrush(self.y_color))
+        self.setOpacity(look.get("axes_opacity") / 100)
+        self.update()
 
     def _reach(self) -> float:
         """Half the length of the lines: far enough to reach any corner of the picture from the origin."""
@@ -87,7 +102,7 @@ class AxesItem(QGraphicsObject):
         font = QFont("Helvetica", max(12, int(L / 8)), QFont.Weight.Bold)
         ascent = QFontMetricsF(font).ascent()
         tips = {"x": QPointF(L, 0), "y": QPointF(0, -L)}  # Where each label goes: at the axis length
-        for line, color, label in ((x_line, X_COLOR, "x"), (y_line, Y_COLOR, "y")):
+        for line, color, label in ((x_line, self.x_color, "x"), (y_line, self.y_color, "y")):
             painter.setPen(_pen(OUTLINE, 5))  # The black edge under each line
             painter.drawLine(line)
             painter.setPen(_pen(color, 2))
@@ -135,14 +150,13 @@ class _RotateHandle(QGraphicsEllipseItem):
 
     RADIUS = 7
 
-    def __init__(self, axes: AxesItem, at: QPointF, colour: QColor, turn: float) -> None:
+    def __init__(self, axes: AxesItem, at: QPointF, turn: float) -> None:
         r = self.RADIUS
         super().__init__(-r, -r, 2 * r, 2 * r, axes)
         self.axes = axes
         self.turn = turn  # Degrees added to the pointer's angle to get the axes' rotation
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
         self.setPos(at)
-        self.setBrush(QBrush(colour))
         self.setPen(_pen(OUTLINE, 1.5))
         self.setCursor(Qt.CursorShape.CrossCursor)
 

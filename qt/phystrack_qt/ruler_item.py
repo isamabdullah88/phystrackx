@@ -17,6 +17,8 @@ from PySide6.QtWidgets import QGraphicsItem, QGraphicsObject
 
 from core.units import unit_suffix
 
+from . import settings as app_settings
+
 BAR_WIDTH = 16      # Screen pixels: the dark bar over the ruler's line
 TICKS = 11          # As the Tk ruler
 TICK_HALF = 8       # Screen pixels either side of the line, for each tick
@@ -34,6 +36,7 @@ class RulerItem(QGraphicsObject):
         super().__init__(parent)
         self.p1, self.p2 = QPointF(p1), QPointF(p2)  # Picture pixels
         self.real_length: float | None = None        # Typed length, once calibrated
+        self.real_length_err = 0.0                   # Its uncertainty, in the same unit (0: none given)
         self.unit = ""                               # Typed unit, e.g. "cm" ("" when none)
         self.editable = False
         self._grab: str | None = None                # "p1", "p2" or "move" while dragging
@@ -41,6 +44,11 @@ class RulerItem(QGraphicsObject):
         self._before_snap: tuple[QPointF, QPointF] | None = None
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)  # Pans the picture until editable
         self.setZValue(3)                            # Above the axes and the tracked boxes
+        app_settings.shared().changed.connect(self._setting_changed)
+
+    def _setting_changed(self, key: str) -> None:
+        if key in ("ruler_opacity", "ruler_line_opacity", "ruler_color"):
+            self.update()
 
     # --- Geometry and calibration ----------------------------------------------------------------
     def px_length(self) -> float:
@@ -59,12 +67,21 @@ class RulerItem(QGraphicsObject):
     def label_text(self) -> str:
         if self.real_length is None:
             return f"{self.px_length():.1f} px"
-        return f"{self.real_length:.2f}{unit_suffix(self.unit)}"
+        error = f" ± {_digits(self.real_length_err)}" if self.real_length_err else ""
+        return f"{self.real_length:.2f}{error}{unit_suffix(self.unit)}"
 
-    def set_length(self, real_length: float, unit: str) -> None:
-        """Calibrates the ruler: its current picture length is this real length."""
-        self.real_length, self.unit = real_length, unit
+    def set_length(self, real_length: float, unit: str, error: float = 0.0) -> None:
+        """Calibrates the ruler: its current picture length is this real length (± error)."""
+        self.real_length, self.unit, self.real_length_err = real_length, unit, float(error)
         self._emit()
+
+    def scale_rel_err(self, end_error_px: float) -> float:
+        """The scale's relative uncertainty: the typed length's, and the placing of the two ends in
+        the picture (each ± end_error_px along the ruler). 0 until the ruler is calibrated."""
+        if not self.real_length or self.px_length() == 0:
+            return 0.0
+        return math.hypot(self.real_length_err / self.real_length,
+                          math.sqrt(2) * end_error_px / self.px_length())
 
     def set_ends(self, p1: QPointF, p2: QPointF) -> None:
         self.p1, self.p2 = self._clamp(QPointF(p1)), self._clamp(QPointF(p2))
@@ -114,12 +131,16 @@ class RulerItem(QGraphicsObject):
         painter.save()
         painter.resetTransform()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(QColor(0, 0, 0, 150), BAR_WIDTH, Qt.PenStyle.SolidLine,
+        look = app_settings.shared()
+        dark = round(255 * look.get("ruler_opacity") / 100)
+        colour = QColor(look.get("ruler_color"))
+        painter.setPen(QPen(QColor(0, 0, 0, dark), BAR_WIDTH, Qt.PenStyle.SolidLine,
                             Qt.PenCapStyle.FlatCap))
         painter.drawLine(a, b)
-        painter.setPen(QPen(QColor("white"), 1.5))
+        painter.setOpacity(look.get("ruler_line_opacity") / 100)   # The line, ticks and label
+        painter.setPen(QPen(colour, 1.5))
         painter.drawLine(a, b)
-        painter.setPen(QPen(QColor("white"), 2))
+        painter.setPen(QPen(colour, 2))
         for i in range(TICKS):
             t = i / (TICKS - 1)
             x, y = a.x() + dx * t, a.y() + dy * t
@@ -139,10 +160,11 @@ class RulerItem(QGraphicsObject):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(0, 0, 0, 170))
         painter.drawRoundedRect(rect, 4, 4)
-        painter.setPen(QColor("white"))
+        painter.setPen(colour)
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 
         if self.editable:
+            painter.setOpacity(1.0)   # The ends can always be found while they can be dragged
             painter.setPen(QPen(QColor("white"), 1.5))
             painter.setBrush(QBrush(HANDLE_COLOR))
             for p in (a, b):
@@ -227,6 +249,11 @@ class RulerItem(QGraphicsObject):
     def _emit(self) -> None:
         self.update()
         self.changed.emit()
+
+
+def _digits(value: float) -> str:
+    """An uncertainty as typed: at least 2 decimals, more when it is smaller than that."""
+    return f"{value:.2f}" if abs(round(value, 2) - value) < 1e-9 else f"{value:.3g}"
 
 
 def _dist(a: QPointF, b: QPointF) -> float:

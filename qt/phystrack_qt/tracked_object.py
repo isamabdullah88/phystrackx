@@ -12,6 +12,8 @@ from PySide6.QtGui import QColor, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import (QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem, QGraphicsPathItem,
                                QGraphicsRectItem, QGraphicsSimpleTextItem)
 
+from . import settings as app_settings
+
 COLORS = ["#ffd400", "#00e5ff", "#ff6bd6", "#7cff4d", "#ff9f1a"]
 OUTLINE = QColor("black")  # Under every selection line, so it reads on any video
 
@@ -108,7 +110,7 @@ class TrackedObject:
         self.number = number
         self.circle = circle  # Drawn as the ellipse in its box; tracked as the box
         self.outline = outline  # Drawn as this outline (fractions of the box), if found automatically
-        self.color = COLORS[(number - 1) % len(COLORS)]
+        self.own_color = self.color = COLORS[(number - 1) % len(COLORS)]   # color: as the Settings have it (restyle)
         self.marked = (box.x(), box.y(), box.width(), box.height())  # Where tracking starts
         self.marked_frame = frame
         self.boxes: dict[int, tuple | None] = {}  # Frame -> tracked box, or None where lost
@@ -116,45 +118,58 @@ class TrackedObject:
         self.tracked_with = None  # (method, settings, start, end) of its last run
         self.restart_frame = None  # Where the user corrected its tracked box (tracking goes on from there)
 
+        self.trail_shown = True    # The trail is drawn (the Show Trail button)
         self.selected = False  # Chosen in the object list: drawn thicker, and it can be dragged
         self.on_move = None  # Called as on_move(obj, box) when the user drags the box
         self.rect = OutlineItem(box, picture, circle, outline)
         self.rect.on_moved = self._dragged
-        self.rect.setPen(_pen(self.color, 2))
         self.rect.setZValue(2)
         self.label = QGraphicsSimpleTextItem(str(number), self.rect)
-        self.label.setBrush(QColor(self.color))
         self.label.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
         self.trail_edge = QGraphicsPathItem(picture)  # The black edge under the trail
         self.trail_edge.setPen(_pen(OUTLINE, 3.5))
         self.trail_edge.setZValue(0.9)
         self.trail = QGraphicsPathItem(picture)
-        trail = QColor(self.color)
-        trail.setAlpha(110)   # The whole track, faint; the part up to the frame shown is bright
-        self.trail.setPen(_pen(trail.name(QColor.NameFormat.HexArgb), 1.5))
         self.trail.setZValue(1)
         self.travelled = QGraphicsPathItem(picture)
-        self.travelled.setPen(_pen(self.color, 2))
         self.travelled.setZValue(1.1)
         self.marker = QGraphicsEllipseItem(-4.5, -4.5, 9, 9, picture)   # The tracked centre, same size at any zoom
         self.marker.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
-        self.marker.setBrush(QColor(self.color))
         self.marker.setPen(_pen("black", 1.5))
         self.marker.setZValue(3)
         self.marker.hide()
         self._points: list = []   # (frame, centre) along the track, in order (draw_trail)
         # The size line and its knob, on the selected object (set_selected)
         self.spoke = QGraphicsLineItem(picture)
-        self.spoke.setPen(_pen(self.color, 1.5, Qt.PenStyle.DashLine))
         self.spoke.setZValue(3)
         self.handle = SizeHandle(picture, self._resize_to)
         self._knob_extra = 0.0   # Frame pixels the knob sits past the box's right edge (_place_handle)
         self.handle.setBrush(QColor("white"))
-        self.handle.setPen(_pen(self.color, 2.5))
         self.handle.setZValue(4)
         self._sizing = False
+        self._lost = False       # The frame shown is one it was lost on (a dotted line)
+        self.restyle()
         self._place_label()
         self.show_handle(False)
+
+    def restyle(self) -> None:
+        """The colours and opacities of the Settings ("auto": the object's own colour)."""
+        look = app_settings.shared()
+        self.color, trail = (self.own_color if c == "auto" else c
+                             for c in (look.get("object_color"), look.get("trail_color")))
+        self._style_rect(self._lost)
+        self.label.setBrush(QColor(self.color))
+        self.marker.setBrush(QColor(self.color))
+        self.spoke.setPen(_pen(self.color, 1.5, Qt.PenStyle.DashLine))
+        self.handle.setPen(_pen(self.color, 2.5))
+        faint = QColor(trail)
+        faint.setAlpha(110)   # The whole track, faint; the part up to the frame shown is bright
+        self.trail.setPen(_pen(faint.name(QColor.NameFormat.HexArgb), 1.5))
+        self.travelled.setPen(_pen(trail, 2))
+        for item in (self.rect, self.marker):   # Not the size line and knob: they are there to be grabbed
+            item.setOpacity(look.get("object_opacity") / 100)
+        for item in (self.trail, self.trail_edge, self.travelled):
+            item.setOpacity(look.get("trail_opacity") / 100)
 
     def set_selected(self, selected: bool, movable: bool) -> None:
         """Selected: a thicker line, and (if movable) the box can be dragged on the picture."""
@@ -217,6 +232,7 @@ class TrackedObject:
             self.on_move(self, box)
 
     def _style_rect(self, lost: bool) -> None:
+        self._lost = lost
         width = 4 if self.selected else 2
         self.rect.setPen(_pen(self.color, width, Qt.PenStyle.DotLine if lost else
                               Qt.PenStyle.SolidLine))
@@ -236,6 +252,28 @@ class TrackedObject:
         self.trail_edge.setPath(QPainterPath())
         self.travelled.setPath(QPainterPath())
         self.marker.hide()
+
+    def show_trail(self, on: bool) -> None:
+        """Draws or hides the trail (the tracked centre's dot and the box stay)."""
+        self.trail_shown = on
+        for item in (self.trail, self.trail_edge, self.travelled):
+            item.setVisible(on)
+
+    def delete_point(self, frame: int) -> None:
+        """Takes the tracked point of `frame` out: a gap, as where the object was lost (and as the
+        agent's delete_points leaves it), so plots, fits and exports leave it out."""
+        self.boxes[frame] = None
+        self.draw_trail()
+
+    def box_at(self, frame: int) -> tuple | None:
+        """Where it is on `frame`: as tracked, or as marked before any tracking; None where it has no point
+        (deleted, lost, or outside its track). `rect` is no answer there: hidden, it keeps an older place."""
+        return self.boxes.get(frame) if self.boxes else self.marked
+
+    def size_near(self, frame: int) -> tuple[float, float]:
+        """Its box's width and height on the tracked frame nearest to `frame` (as marked, if there is none)."""
+        near = min((f for f, b in self.boxes.items() if b is not None), key=lambda f: abs(f - frame), default=None)
+        return tuple((self.marked if near is None else self.boxes[near])[2:4])
 
     def keep_before(self, frame: int, first: int = 0) -> None:
         """Tracking again from `frame`: the track from there on goes, what came before stays (a

@@ -22,11 +22,11 @@ def test_playback() -> None:
     h.pump(lambda: w.source.has_proxy, 60)
     h.check("the speed button starts at 100%", w.speed_btn.text() == "Speed: 100%", w.speed_btn.text())
     texts = []
-    for _ in range(4):
+    for _ in range(6):
         w.speed_btn.click()
         texts.append(w.speed_btn.text())
-    h.check("the speed button steps 150, 25, 50, 100 percent",
-            texts == ["Speed: 150%", "Speed: 25%", "Speed: 50%", "Speed: 100%"],
+    h.check("the speed button steps 150, 200, 300, 25, 50, 100 percent",
+            texts == [f"Speed: {p}%" for p in (150, 200, 300, 25, 50, 100)],
             str(texts))
 
     w.seek.setValue(0)

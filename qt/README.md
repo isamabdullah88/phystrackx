@@ -63,6 +63,10 @@ A window with a left sidebar of buttons, the video view, and a seek bar.
   a re-encoded clip as in the Tk app.
 - **Place Axis**: click to place the origin. Drag a line to move the axes, drag the round handle
   at the end of the x axis to rotate them.
+- **Ruler length and errors**: type `58.42 ± 0.25 cm` (or `+/-`). That error, the placing of the ruler's ends
+  and each point's own error (Settings, in picture pixels) go into the plots' error bars, the fits' errors
+  and the CSV files' last columns. The scale's error moves every length by the same fraction, so it is
+  added to the lengths' errors at the end and never weights a fit; periods do not depend on it.
 - **Mark Rectangle**: drag a box around each object; Escape when done. The object just marked is
   selected, so D removes it at once (a quick redo).
 - **Fine-tuning a selection**: the selected object has a size line from its centre with a knob;
@@ -92,6 +96,27 @@ A window with a left sidebar of buttons, the video view, and a seek bar.
   and the status bar shows the full path. Save Project As… still asks, for when another place is wanted.
 - **View**: pinch or Cmd+scroll to zoom, scroll to pan, double-click the picture to fit it.
 - **Seek**: drag the bar, or Left and Right arrows for one frame.
+- **Speed**: 25, 50, 100, 150, 200 and 300 % (keys 1-6).
+- **Delete Point** (Delete or Backspace): the selected object's point on the frame shown. Cmd+Z (Ctrl+Z) takes
+  back the latest change, and again the one before it; Cmd+Shift+Z (Ctrl+Shift+Z) redoes, until a new
+  change is made. Both are in the **Edit** menu. D still removes the whole object.
+- **Mark Point** (X): the selected (tracked) object's outline follows the mouse, at its size ([ and ] change it). A
+  click puts its point there, new or in place of the one it has, and goes one frame forward for the next click.
+  Left and Right skip frames, Undo takes a click back, and Escape or X ends it. Track on a frame with no point
+  asks for one this way first (one click, on that frame).
+- **Follow** (O) keeps the selected object in the middle of the view; **Show Trail** (L) shows or hides its
+  trail; **Hide Sidebar** (B) hides the panels on the right.
+- **Correct for motion blur** (Track's options, off by default): on fast frames it looks for the outline of the
+  ball smeared by its own speed, whose middle is mid-exposure. Its two numbers are the share of each frame
+  the shutter is open and the shortest smear to correct. Tried on drawn clips only (`tests/test_features.py`).
+- **The right sidebar** can be dragged narrow by its edge; let go of at the window's right side, it is hidden, and
+  Hide/Show Sidebar (B) brings it back as wide as it was.
+- **Settings, Display page**: the opacity and colour of the trails, the objects' outlines, the axes and the ruler,
+  and upscaled rendering (2, 4 or 8 samples per screen pixel, for smooth edges on all of them; off by default).
+- **Settings, Keys page**: every key the app answers to (`phystrack_qt/keybinds.py`), each of which can be changed,
+  taken away, or reset. A key already in use is refused.
+- **Settings, General page**: point error, default plot fit, and the most threads tracking may use (the
+  positions are the same whatever the number, `core/threads.py`).
 - **Correcting a track part-way**: stop, move the box back onto the object on that frame, and Track
   again. The track before that frame is kept; only the part from there on is tracked again.
 - **History** (right bar, under the objects): every change is an event. Click one to go back to it;

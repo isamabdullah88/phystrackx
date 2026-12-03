@@ -14,15 +14,11 @@ import os
 import sys
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QKeySequence, QPainter, QPalette, QPen
+from PySide6.QtGui import QAction, QColor, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (QAbstractButton, QHBoxLayout, QMainWindow, QMenu, QStackedWidget, QTabBar,
                                QVBoxLayout, QWidget)
 
-from . import windows
-
-# The physical Control key: Qt calls it Meta on macOS (where Ctrl is Cmd, and Cmd+Tab is the system's)
-_CONTROL = Qt.KeyboardModifier.MetaModifier if sys.platform == "darwin" else Qt.KeyboardModifier.ControlModifier
-
+from . import keybinds, windows
 
 TAB_WIDTH = (160, 260)   # A tab's narrowest and widest, in pixels: wide as a browser's, names elided past it
 
@@ -166,11 +162,9 @@ class TabWindow(QMainWindow):
         self.setCentralWidget(self.tabs)
 
         self.window_menu = QMenu("Window", self)
-        for text, step, keys in (("Next Tab", 1, (QKeySequence(_CONTROL | Qt.Key.Key_Tab), QKeySequence("Ctrl+}"))),
-                                 ("Previous Tab", -1, (QKeySequence(_CONTROL | Qt.KeyboardModifier.ShiftModifier |
-                                                                    Qt.Key.Key_Tab), QKeySequence("Ctrl+{")))):
+        for text, step, key in (("Next Tab", 1, "next_tab"), ("Previous Tab", -1, "previous_tab")):
             action = QAction(text, self.window_menu)
-            action.setShortcuts(list(keys))
+            keybinds.action(action, key, f"{key}_2")
             action.triggered.connect(lambda _=False, s=step: self.step(s))
             self.window_menu.addAction(action)
         self.window_menu.addSeparator()
@@ -178,13 +172,13 @@ class TabWindow(QMainWindow):
         self.window_menu.aboutToShow.connect(self._fill_window_menu)
         for n in range(1, 10):   # Ctrl+1..9 (Cmd on macOS): that tab; 9 is the last, as in browsers
             action = QAction(self)
-            action.setShortcut(QKeySequence(f"Ctrl+{n}"))
+            keybinds.action(action, f"tab_{n}")
             action.triggered.connect(lambda _=False, k=n: self.select(k))
             self.addAction(action)
         # Settings…: on macOS, Qt moves an action with this role to the app menu, wherever it is put
         self.settings_action = QAction("Settings…", self)
         self.settings_action.setMenuRole(QAction.MenuRole.PreferencesRole)
-        self.settings_action.setShortcut(QKeySequence("Ctrl+,"))
+        keybinds.action(self.settings_action, "settings")
         self.settings_action.triggered.connect(self._open_settings)
         self.settings_menu = None
         if sys.platform == "darwin":

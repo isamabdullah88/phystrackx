@@ -28,7 +28,7 @@ def test_keys() -> None:
         h.check(f"the label is '{text}', with the key '{key}' beside it", button.text() == text
                 and button.key == key, f"{button.text()!r} key {button.key!r}")
     h.check("the speed button shows its key range", w.speed_btn.text() == "Speed: 100%"
-            and w.speed_btn.key == "1-4", w.speed_btn.text())
+            and w.speed_btn.key == "1-6", w.speed_btn.text())
 
     QTest.keyClick(w, Qt.Key.Key_R)
     h.check("with no video, a key does nothing (r does not start Mark Rectangle)",

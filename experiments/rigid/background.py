@@ -19,6 +19,8 @@ import warnings
 import cv2
 import numpy as np
 
+from core import threads
+
 
 def _gray(frame) -> np.ndarray:
     return (cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame).astype(np.float32)
@@ -62,7 +64,8 @@ def estimate_background(frames, count: int = 30, max_shift: float = 1.5,
     stack = np.stack([_gray(frames[i]) for i in picks])
     means = stack.mean(axis=(1, 2), keepdims=True)
     stack *= float(means.mean()) / np.maximum(means, 1e-3)
-    background = np.median(stack, axis=0).astype(np.float32)
+    rows = [slice(y, y + 64) for y in range(0, stack.shape[1], 64)]
+    background = np.concatenate(threads.each(lambda part: np.median(stack[:, part], axis=0), rows)).astype(np.float32)
     if camera_moved(stack, background, max_shift):
         return None
     if discs:

@@ -23,9 +23,10 @@ import time
 import numpy as np
 from PySide6.QtCore import QObject, Signal
 
-from core import PixelRect
+from core import PixelRect, threads
 from media import VideoReader
 
+from . import settings as app_settings
 from .parent_imports import import_light
 from .track_methods import BY_KEY, DEFAULT, engine_settings
 
@@ -93,6 +94,7 @@ class TrackJob(QObject):
         self.method = BY_KEY[method]
         self.settings = engine_settings(self.method, options or {})
         self.outlines = outlines or [None] * len(boxes)
+        self.max_threads = app_settings.shared().get("max_threads")
         self._stop = threading.Event()
         self._sent = (0.0, None)     # When the progress was last sent, and its stage
         self.logger = logging.getLogger(__name__)
@@ -113,7 +115,8 @@ class TrackJob(QObject):
     def _work(self) -> None:
         reader = None
         try:
-            reader = VideoReader(self.proxy_path)
+            threads.set_limit(self.max_threads)
+            reader = VideoReader(self.proxy_path, threads.decoders())
             t0 = time.perf_counter()
             if self.method.engine == "nanotrack":
                 done = self._live_nanotrack(reader)
@@ -157,7 +160,11 @@ class TrackJob(QObject):
                     centres[k][index - self.start] = (cx, cy)
                     found.append((cx - w / 2, cy - h / 2, w, h))
                 else:
-                    found.append((rect.xmin, rect.ymin, rect.width, rect.height) if ok else None)
+                    # NanoTrack's own box grows and shrinks with its guess of the object's size, which
+                    # moved its centre about: the marked size is kept, around its box's centre
+                    _, _, w, h = self.boxes[k]
+                    found.append((rect.xmin + (rect.width - w) / 2, rect.ymin + (rect.height - h) / 2, w, h)
+                                 if ok else None)
             self.tracked.emit(index, found)
             self._progress("Tracking", index, lo + (hi - lo) * (index - self.start) / max(1, self.end - self.start))
             # The view draws the tracker's own frames, so the UI thread never decodes during a run
@@ -224,7 +231,8 @@ class TrackJob(QObject):
                     self._progress("Finding the centres", self.start + i,
                                    0.9 + 0.1 * (k + i / max(1, n)) / len(centres))
                 fixed, _, _ = ringfit.ring_refine(frames, fixed, status, max(w, h) / 2.0, background,
-                                                  physics.MEASURED, report)
+                                                  physics.MEASURED, report,
+                                                  ringfit.blur_settings(self.settings), physics.LOST)
             if self.settings.get("physics"):
                 fixed, status = physics.refine(fixed, status, max(w, h) / 2.0)
             results.append((fixed, status))

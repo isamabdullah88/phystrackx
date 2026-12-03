@@ -14,14 +14,13 @@ import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel,
                                QMessageBox, QPushButton, QVBoxLayout, QWidget)
 
-from . import project_file
+from . import keybinds, project_file
 from .analysis import attach_fit
 from .fit_table import ModelTable
-from .measure import derivative
+from .measure import derivative, derivative_gain, total_error
 
 # Kind, and the name in the dialog
 KINDS = [
@@ -60,40 +59,47 @@ def choose_plots(parent: QWidget, default=DEFAULT_KINDS) -> list[str] | None:
 
 
 def open_plots(number: int, t: np.ndarray, xy: np.ndarray, unit: str, kinds: list[str],
-               video_path: str | None = None, on_saved=None) -> list:
+               video_path: str | None = None, on_saved=None, point_err: float = 0.0,
+               scale_rel: float = 0.0) -> list:
     """Opens one window per kind for the object `number`. Returns them (keep them referenced).
-    Saved files go next to `video_path`; `on_saved(message)` is told where."""
+    Saved files go next to `video_path`; `on_saved(message)` is told where. `point_err` is each
+    position's random error per axis (in `unit`), `scale_rel` the length scale's relative error:
+    they give the error bars, and go into the fits' errors."""
     x, y = xy[:, 0], xy[:, 1]
     r = np.hypot(x, y)
+    vx, vy = derivative(x, t), derivative(y, t)
+    v_err, a_err = point_err * derivative_gain(t), point_err * derivative_gain(t, 2)
     spec = {
-        # kind: (name, x data, y data, x label, y label, colour, time for the fit panel or None,
-        #        column names for the saved data)
-        "x": ("x against time", t, x, "$T(s)$", _axis("$x$", unit), "m", t,
+        # kind: (name, x data, y data, the y data's random error, x label, y label, colour, time for
+        #        the fit panel or None, column names for the saved data)
+        "x": ("x against time", t, x, point_err, "$T(s)$", _axis("$x$", unit), "m", t,
               ("time_s", f"x ({unit})")),
-        "y": ("y against time", t, y, "$T(s)$", _axis("$y$", unit), "m", t,
+        "y": ("y against time", t, y, point_err, "$T(s)$", _axis("$y$", unit), "m", t,
               ("time_s", f"y ({unit})")),
-        "r": ("distance against time", t, r, "$T(s)$", _axis("$r$", unit), "m", t,
+        "r": ("distance against time", t, r, point_err, "$T(s)$", _axis("$r$", unit), "m", t,
               ("time_s", f"r ({unit})")),
-        "xy": ("y against x", x, y, _axis("$x$", unit), _axis("$y$", unit), "c", None,
+        "xy": ("y against x", x, y, point_err, _axis("$x$", unit), _axis("$y$", unit), "c", None,
                (f"x ({unit})", f"y ({unit})")),
-        "dx": ("dx/dt", t, derivative(x, t), "$T(s)$",
+        "dx": ("dx/dt", t, vx, v_err, "$T(s)$",
                _axis(r"$\frac{dx}{dt}$", f"{unit}/s"), "g", None,
                ("time_s", f"dx/dt ({unit}/s)")),
-        "dy": ("dy/dt", t, derivative(y, t), "$T(s)$",
+        "dy": ("dy/dt", t, vy, v_err, "$T(s)$",
                _axis(r"$\frac{dy}{dt}$", f"{unit}/s"), "g", None,
                ("time_s", f"dy/dt ({unit}/s)")),
-        "d2x": ("d²x/dt²", t, derivative(derivative(x, t), t), "$T(s)$",
+        "d2x": ("d²x/dt²", t, derivative(vx, t), a_err, "$T(s)$",
                 _axis(r"$\frac{d^2x}{dt^2}$", f"{unit}/s²"), "b", None,
                 ("time_s", f"d2x/dt2 ({unit}/s2)")),
-        "d2y": ("d²y/dt²", t, derivative(derivative(y, t), t), "$T(s)$",
+        "d2y": ("d²y/dt²", t, derivative(vy, t), a_err, "$T(s)$",
                 _axis(r"$\frac{d^2y}{dt^2}$", f"{unit}/s²"), "b", None,
                 ("time_s", f"d2y/dt2 ({unit}/s2)")),
     }
     windows = []
     for kind in kinds:
-        name, xdata, ydata, xlabel, ylabel, colour, fit_time, columns = spec[kind]
+        name, xdata, ydata, random_err, xlabel, ylabel, colour, fit_time, columns = spec[kind]
+        yerr = total_error(ydata, random_err, scale_rel)
+        xerr = total_error(xdata, point_err, scale_rel) if kind == "xy" else None   # Time has none
         window = PlotWindow(f"[O-{number}] {name}", xdata, ydata, xlabel, ylabel, colour, unit,
-                            fit_time, columns)
+                            fit_time, columns, yerr, xerr, point_err, scale_rel)
         window.video_path, window.on_saved = video_path, on_saved
         window.file_suffix = f"_object{number}_{kind}"
         window.kind, window.number = kind, number   # The main window's plot settings (history, tools)
@@ -114,13 +120,21 @@ def _padded(values: np.ndarray) -> tuple[float, float]:
     return lo - pad, hi + pad
 
 
-def write_plot_csv(path: str, columns: tuple[str, str], xdata, ydata) -> None:
-    """The plotted points: one row per point, with the two column names as the header."""
+def write_plot_csv(path: str, columns: tuple[str, str], xdata, ydata, yerr=None, xerr=None) -> None:
+    """The plotted points: one row per point, with the two column names as the header. Their errors,
+    when given, are extra columns after those ("r_err (cm)")."""
+    errors = [(name, err) for name, err in ((columns[1], yerr), (columns[0], xerr)) if err is not None]
     with open(path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(columns)
-        for x, y in zip(xdata, ydata):
-            writer.writerow([f"{x:.6g}", f"{y:.6g}"])
+        writer.writerow([*columns, *(_error_name(name) for name, _ in errors)])
+        for i, (x, y) in enumerate(zip(xdata, ydata)):
+            writer.writerow([f"{x:.6g}", f"{y:.6g}", *(f"{err[i]:.4g}" for _, err in errors)])
+
+
+def _error_name(column: str) -> str:
+    """"r (cm)" -> "r_err (cm)"."""
+    name, space, unit = column.partition(" ")
+    return f"{name}_err{space}{unit}"
 
 
 def write_results(path: str, title: str, text: str) -> None:
@@ -141,13 +155,15 @@ class PlotWindow(QWidget):
 
     def __init__(self, title: str, xdata: np.ndarray, ydata: np.ndarray, xlabel: str, ylabel: str,
                  colour: str, unit: str = "", fit_time: np.ndarray | None = None,
-                 columns: tuple[str, str] = ("x", "y")) -> None:
+                 columns: tuple[str, str] = ("x", "y"), yerr: np.ndarray | None = None,
+                 xerr: np.ndarray | None = None, point_err: float = 0.0, scale_rel: float = 0.0) -> None:
         super().__init__()
         self.setWindowTitle(title)
         self.resize(1100, 640)
         self.title_text = title
         self.columns = columns
         self.xdata, self.ydata = np.asarray(xdata), np.asarray(ydata)
+        self.yerr, self.xerr = yerr, xerr    # Total errors, per point (None: not given)
         self.figure = Figure(figsize=(12, 6))
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.toolbar = _Toolbar(self.canvas, self)
@@ -164,7 +180,7 @@ class PlotWindow(QWidget):
         self.save_btn = QPushButton("Save")
         self.save_btn.setToolTip("Saves the picture, the data and the fit results next to the video")
         self.save_btn.clicked.connect(self.save_all)
-        QShortcut(QKeySequence("Ctrl+W"), self, self.close)   # Cmd+W on macOS: closes this plot only
+        keybinds.shortcut("plot_close", self, self.close)   # Cmd+W on macOS: closes this plot only
         buttons.addWidget(self.save_btn)
         self.saved_label = QLabel("")        # Where the files went, in full
         self.saved_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -172,6 +188,9 @@ class PlotWindow(QWidget):
         layout.addLayout(buttons)
 
         ax = self.figure.add_subplot(111)
+        if any(e is not None and np.any(e > 0) for e in (yerr, xerr)):
+            ax.errorbar(xdata, ydata, yerr=yerr, xerr=xerr, fmt="none", ecolor="0.6", elinewidth=0.8,
+                        alpha=0.6, zorder=1, label="_errors")   # Under the points, not in the legend
         ax.plot(xdata, ydata, ".", color=colour, label="data")
         ax.set_title(title)
         ax.set_xlabel(xlabel)
@@ -181,7 +200,8 @@ class PlotWindow(QWidget):
         # Position against time: the data is shown at once, and the fit panel (with the legend)
         # follows when its first fit is done (analysis.FitPanel). Other plots get a legend here,
         # placed away from the data, and movable.
-        self.fit_panel = attach_fit(self.figure, ax, fit_time, ydata, unit) if fit_time is not None else None
+        self.fit_panel = attach_fit(self.figure, ax, fit_time, ydata, unit, point_err, scale_rel) \
+            if fit_time is not None else None
         self.model_table = None
         if self.fit_panel is not None:
             # The models, on the left: a click or Up / Down shows another model's fit
@@ -189,8 +209,8 @@ class PlotWindow(QWidget):
             middle.insertWidget(0, self.model_table)
             self.model_table.chosen.connect(self.fit_panel.choose)
             self.fit_panel.on_fits = self.model_table.set_fits
-            QShortcut(QKeySequence(Qt.Key.Key_Up), self, lambda: self.model_table.step(-1))
-            QShortcut(QKeySequence(Qt.Key.Key_Down), self, lambda: self.model_table.step(1))
+            keybinds.shortcut("plot_previous", self, lambda: self.model_table.step(-1))
+            keybinds.shortcut("plot_next", self, lambda: self.model_table.step(1))
             self.resize(1100 + self.model_table.sizeHint().width(),
                         max(680, self.model_table.rows_height() + 240))   # Every row in view
         else:
@@ -220,7 +240,7 @@ class PlotWindow(QWidget):
         paths = [picture, stem + ".csv"]
         try:
             self.figure.savefig(picture, dpi=150)
-            write_plot_csv(paths[1], self.columns, self.xdata, self.ydata)
+            write_plot_csv(paths[1], self.columns, self.xdata, self.ydata, self.yerr, self.xerr)
             if self.results is not None:
                 paths.append(stem + "_fit.txt")
                 write_results(paths[2], self.title_text, self.results.get_text())

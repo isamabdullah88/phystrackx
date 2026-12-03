@@ -29,7 +29,7 @@ Period: T = 2*pi/omega from the fit, and the spacing of successive peaks and tro
 Author: Isam Balghari
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 
 import numpy as np
@@ -512,6 +512,40 @@ def param_lines(fit: FitResult, unit: str = "") -> list:
             line += f"   tau = {fit.tau:.3g} s"
         lines.append(line)
     return lines
+
+
+# How each parameter scales with the length scale: a length (or a speed, an acceleration) with it, the
+# quadratic drag's k (1/length) against it. The others (rates, times, angles) do not depend on it
+_LENGTH_LIKE = {"A", "z0", "C", "D", "L", "v0", "m", "f", "k"}
+
+
+def with_measurement_errors(fit: FitResult, t, y, point_err: float = 0.0, scale_rel: float = 0.0) -> FitResult:
+    """
+    The fit with the measurement's own errors in its parameters' errors.
+
+    The fit's errors come from the scatter about the curve. Where the points' known random error
+    `point_err` is larger than that scatter, every error grows by the ratio (never shrinks: the
+    scatter also holds what the model misses). `scale_rel`, the length scale's relative error, is
+    the same for every point, so it is not a weight in the fit: it is added in quadrature to the
+    parameters that carry a length. The period does not depend on the scale.
+    """
+    if not fit.ok or (point_err <= 0 and scale_rel <= 0):
+        return fit
+    t, y = np.asarray(t, dtype=float), np.asarray(y, dtype=float)
+    keep = np.isfinite(t) & np.isfinite(y)
+    t, y = t[keep], y[keep]
+    spec = MODELS[fit.model]
+    residuals = y - spec.func(t - fit.t0, *(fit.params[k] for k in spec.names))
+    scatter = math.sqrt(float(np.sum(residuals ** 2)) / max(1, len(t) - len(spec.names)))
+    grow = max(1.0, point_err / scatter) if scatter > 0 else 1.0
+    errors = {k: math.hypot(e * grow, fit.params[k] * scale_rel if k in _LENGTH_LIKE else 0.0)
+              for k, e in fit.errors.items()}
+    return replace(fit, errors=errors, period_err=fit.period_err * grow)
+
+
+def drop_error(drop: "InitialDrop", point_err: float = 0.0, scale_rel: float = 0.0) -> float:
+    """The initial drop's error: two tracked points' random errors, and the scale's share of it."""
+    return math.hypot(math.sqrt(2) * point_err, drop.drop * scale_rel)
 
 
 def fit_damped(t, y, warm: "FitResult | None" = None) -> FitResult:

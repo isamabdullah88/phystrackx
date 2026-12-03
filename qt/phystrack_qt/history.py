@@ -22,6 +22,7 @@ from PySide6.QtWidgets import QListWidget, QListWidgetItem
 
 COMMIT_MS = 300  # A change is committed once no other came for this long (drags make one event)
 ACTIONS = ("open", "export_csv", "save_plots", "save_project", "plots", "revert", "copy_setup", "note")
+KEEP_REDO = ("save_plots", "export_csv", "save_project", "plots", "note")   # Change no setup: Redo still applies
 COOKBOOK_OPS = ("save_plots", "export_csv", "save_project")   # The saves and exports: kept with the project, for recipes
 
 
@@ -74,6 +75,7 @@ class History(QObject):
         self.agent_calls = 0    # Agent tool calls under way on this window
         self.forced_who = None  # A test harness acting as the user, whatever runs meanwhile
         self.head = 0           # The event whose state is the window's now
+        self._redo: list[tuple[int, Event]] = []   # What each undo in effect left: the event to go back to, and the one undone
         self.paused = False     # True while a revert or an open puts state back (not a change)
         self._op, self._params = None, {}
         self._snap = None
@@ -91,6 +93,7 @@ class History(QObject):
         self._op, self._params, self._snap = None, {}, None
         self.events.clear()
         self.cookbook.clear()
+        self._redo.clear()
         self.head = 0
         self.changed.emit()
 
@@ -128,6 +131,8 @@ class History(QObject):
         return self._add(op, text, params or {}, self.snapshot())
 
     def _add(self, op, text, params, snap, base: int | None = None) -> Event:
+        if op not in KEEP_REDO:   # A new change, or a click in the list (undo and redo put theirs back)
+            self._redo.clear()
         event = Event(len(self.events) + 1, op, text, self.who, params, snap,
                       base=self.head if base is None else base)
         self.events.append(event)
@@ -148,7 +153,43 @@ class History(QObject):
     def last(self) -> int:
         return self.events[-1].n if self.events else 0
 
-    def revert_target(self, n: int) -> dict | None:
+    def _state_of(self, n: int) -> int:
+        """The event that made the state event n left: n itself, or what a revert went back to."""
+        while n and self.events[n - 1].op == "revert":
+            n = self.events[n - 1].base
+        return n
+
+    def undo_target(self) -> tuple[int, Event] | None:
+        """(the event to go back to, the event that undoes): the latest change in effect. Events that
+        changed nothing in the setup (a save, an export), and opening a plot, are passed over."""
+        self.flush()
+        n = self._state_of(self.head)
+        while n:
+            event = self.events[n - 1]
+            base = self._state_of(event.base)
+            if not base:
+                return None
+            if event.op != "plots" and not _same(event.snap, self.events[base - 1].snap):
+                return base, event
+            n = base
+        return None
+
+    def redo_target(self) -> tuple[int, Event] | None:
+        """(the event to go back to, the event that comes back): the latest undo's, if nothing has
+        changed since."""
+        self.flush()
+        return self._redo[-1] if self._redo else None
+
+    def step(self, revert, undone: Event | None = None) -> bool:
+        """Runs `revert` (which goes to an undo's or redo's target, and logs it) and keeps the redo list
+        in step: an undo adds the state it left, with the event it `undone`; a redo (None) drops one."""
+        here, redo = self._state_of(self.head), list(self._redo)
+        if not revert():
+            return False
+        self._redo = redo + [(here, undone)] if undone is not None else redo[:-1]
+        return True
+
+    def revert_target(self, n: int, text: str | None = None) -> dict | None:
         """The snapshot to put back to go to event n, and the revert event logged: its state is
         n's, so n and what led to n are in effect, and the rest is undone (going back to a greyed
         event redoes it, with what came before it). None if there is no such event."""
@@ -156,7 +197,7 @@ class History(QObject):
         if not 1 <= n <= len(self.events) or n == len(self.events):
             return None
         target = self.events[n - 1]
-        self._add("revert", f"Back to #{n}: {target.text[:60]}", {"to": n}, target.snap, base=n)
+        self._add("revert", text or f"Back to #{n}: {target.text[:60]}", {"to": n}, target.snap, base=n)
         return target.snap
 
     def since(self, n: int) -> list[list]:

@@ -55,9 +55,9 @@ SPECS = {
                    "scores (0-1) and warnings for doubtful ones.", {"src": "str", "only": "ints?"}, ""),
     "revert": ("Go back to event n (logged too; revert to a later n to undo it).", {"n": "int"}, ""),
     "trim": ("Trim to frames start..end.", {"start": "int", "end": "int"}, ""),
-    "ruler": ("Place or change the ruler: ends p1, p2; real length and unit (50, cm); auto snaps "
-              "the ends to the ruler's ends.",
-              {"p1": "pt?", "p2": "pt?", "length": "num?", "unit": "str?", "auto": "bool?"}, ""),
+    "ruler": ("Place or change the ruler: ends p1, p2; its length, unit, error (50, cm, 0.1); "
+              "auto snaps the ends to it.",
+              {"p1": "pt?", "p2": "pt?", "length": "num?", "unit": "str?", "auto": "bool?", "err": "num?"}, ""),
     "axes": ("Place or change the axes: origin x, y; rot in degrees (clockwise). auto turns them "
              "(up to 10 deg) to line up with the nearest straight line (a tube, a track), sliding "
              "the origin onto it; axis: x or y to line up (default: whichever lies along a line).",

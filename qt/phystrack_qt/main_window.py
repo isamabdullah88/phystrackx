@@ -19,7 +19,7 @@ import os
 import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QAction, QColor, QKeySequence, QPen, QShortcut
+from PySide6.QtGui import QAction, QColor, QPen
 from PySide6.QtWidgets import (QDialog, QDockWidget, QFileDialog, QFrame, QHBoxLayout, QInputDialog,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
                                QMessageBox, QProgressBar, QPushButton, QSlider, QVBoxLayout,
@@ -27,9 +27,11 @@ from PySide6.QtWidgets import (QDialog, QDockWidget, QFileDialog, QFrame, QHBoxL
 
 from core.autoaxis import snap_axis
 from core.autoruler import snap_ruler
-from core.units import parse_length
+from core.units import parse_length_uncertainty
 
 from . import plot_warmup, project_file, recent, session, windows
+from . import keybinds
+from . import settings as app_settings
 from .axes_item import AxesItem
 from .history import History, HistoryPanel
 from .measure import export_csv, physical, track_series
@@ -40,12 +42,14 @@ from .tracking import TrackJob
 from .video_source import VideoSource
 from .autodetect import DEFAULT_TOLERANCE, find_object, outline_relative
 from .key_button import KeyButton
-from .video_view import TOOL_AUTO, TOOL_BOX, TOOL_CIRCLE, TOOL_CLICK, TOOL_MOVE, TOOL_NONE, VideoView
+from .video_view import TOOL_AUTO, TOOL_BOX, TOOL_CIRCLE, TOOL_CLICK, TOOL_MOVE, TOOL_NONE, TOOL_POINT, VideoView
 
 SIDEBAR_WIDTH = 170
+SIDE_MIN_WIDTH = 60   # The right docks can be dragged this narrow...
+COLLAPSE_AT = 30      # ...and are hidden when their edge is let go of this close to the window's right side
 FLASH_STYLE = "QPushButton { border: 3px solid #ff2020; }"  # The red outline shown when a button is pressed
 FLASH_MS = 400
-SPEEDS = [0.25, 0.5, 1.0, 1.5]  # Playback speeds, in the order the Speed button steps through them
+SPEEDS = [0.25, 0.5, 1.0, 1.5, 2.0, 3.0]  # Playback speeds, in the order the Speed button steps through them
 
 
 RULER_HALF_WIDTH = 15  # Auto Ruler: half the bar's width, in picture pixels (the object lies within it)
@@ -112,20 +116,25 @@ class MainWindow(QMainWindow):
 
         # Menu: grouped as a browser's File menu is (new and open; close and save; export)
         file_menu = self.menuBar().addMenu("File")
-        self._action(file_menu, "New Tab", lambda: windows.new_window(host=self.host), "Ctrl+T")
-        self._action(file_menu, "New Window", lambda: windows.new_window(separate=True), "Ctrl+N")
-        self._action(file_menu, "Reopen Closed Tab", lambda: windows.reopen_closed(), "Ctrl+Shift+T")
-        self._action(file_menu, "Open Video…", self.choose_video, "Ctrl+Shift+O")
-        self._action(file_menu, "Open Project…", self.open_project, "Ctrl+O")
+        self._action(file_menu, "New Tab", lambda: windows.new_window(host=self.host), "new_tab")
+        self._action(file_menu, "New Window", lambda: windows.new_window(separate=True), "new_window")
+        self._action(file_menu, "Reopen Closed Tab", lambda: windows.reopen_closed(), "reopen_tab")
+        self._action(file_menu, "Open Video…", self.choose_video, "open_video")
+        self._action(file_menu, "Open Project…", self.open_project, "open_project")
         self.recent_menu = file_menu.addMenu("Open Recent")
         self.recent_menu.aboutToShow.connect(self._fill_recent_menu)
         file_menu.addSeparator()
-        self._action(file_menu, "Close Window", lambda: self.window().close(), "Ctrl+Shift+W")   # Every tab in it
-        self._action(file_menu, "Close Tab", self.close_tab, "Ctrl+W")
-        self._action(file_menu, "Save Project", self.save_project, "Ctrl+S")
-        self._action(file_menu, "Save Project As…", self.save_project_as, "Ctrl+Shift+S")
+        self._action(file_menu, "Close Window", lambda: self.window().close(), "close_window")   # Every tab in it
+        self._action(file_menu, "Close Tab", self.close_tab, "close_tab")
+        self._action(file_menu, "Save Project", self.save_project, "save")
+        self._action(file_menu, "Save Project As…", self.save_project_as, "save_as")
         file_menu.addSeparator()
         self._action(file_menu, "Export Data (CSV)…", self.export_data)
+        edit_menu = self.menuBar().addMenu("Edit")
+        self.undo_action = self._action(edit_menu, "Undo", lambda: self.undo(), "undo")   # Cmd on macOS
+        self.redo_action = self._action(edit_menu, "Redo", lambda: self.redo(), "redo")
+        edit_menu.aboutToShow.connect(self._show_edit_menu)
+        edit_menu.aboutToHide.connect(self._edit_menu_hidden)
 
         # Sidebar
         sidebar = QFrame()
@@ -143,7 +152,7 @@ class MainWindow(QMainWindow):
         self.export_btn = QPushButton("Export Data")
         self.start_btn = KeyButton("Video Start", "s")  # Bottom of the sidebar: jump to the trim
         self.end_btn = KeyButton("Video End", "e")
-        self.speed_btn = KeyButton("", "1-4")
+        self.speed_btn = KeyButton("", "1-6")
         for button, action in ((self.import_btn, self.choose_video),
                                (self.trim_btn, self.toggle_trim),
                                (self.ruler_btn, self.start_ruler),
@@ -246,6 +255,7 @@ class MainWindow(QMainWindow):
         self.view = VideoView()
         self.view.clicked.connect(self._place_axes)
         self.view.box_drawn.connect(self._add_object)
+        self.view.point_marked.connect(self._mark_point)
         self.view.dragged.connect(self._move_drag)
         self.view.zoom_changed.connect(lambda z: self.zoom_label.setText(f"zoom {z:.2f}x"))
         self.view.zoom_changed.connect(self._replace_knobs)   # A knob steps aside when its box is small on screen
@@ -259,6 +269,11 @@ class MainWindow(QMainWindow):
         seek_row = QHBoxLayout()
         seek_row.addWidget(self.seek, 1)
         seek_row.addWidget(self.frame_label)
+        self.sidebar_btn = KeyButton("Hide Sidebar", "b")
+        self.sidebar_btn.setMinimumWidth(130)
+        self.sidebar_btn.setToolTip("Show or hide the panels on the right: objects, history and assistant")
+        self.sidebar_btn.clicked.connect(self.toggle_sidebar)
+        seek_row.addWidget(self.sidebar_btn)
 
         self.trim_row = QWidget()
         trim = QHBoxLayout(self.trim_row)
@@ -309,31 +324,39 @@ class MainWindow(QMainWindow):
         self._build_object_dock()
         self._build_history_dock()
         self._build_assistant_dock()
+        panels = (self.object_dock.widget(), self.history_panel, self.assistant_panel)
+        self._start_width = max(p.minimumSizeHint().width() for p in panels)   # The docks', until dragged (showEvent)
+        for panel in panels:
+            panel.setMinimumWidth(SIDE_MIN_WIDTH)   # Else their buttons' texts keep the docks wide
+        self._dock_width = 0          # The docks' width before the last drag of their edge (shown again at it)
+        self._dragging_docks = False
         windows.AGENT.changed.connect(self._show_agent)
+        app_settings.shared().changed.connect(self._look_changed)
 
-        # One frame at a time with the arrows; Escape ends a tool; zoom from the keyboard
-        QShortcut(QKeySequence(Qt.Key.Key_Left), self, lambda: self._step(-1))
-        QShortcut(QKeySequence(Qt.Key.Key_Right), self, lambda: self._step(1))
-        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self._cancel_tool)
-        QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._space)   # Plays, or stops a working agent
-        # Letters act as pressing the button labelled with them (a disabled button does nothing)
-        for key, button in ((Qt.Key.Key_I, self.import_btn), (Qt.Key.Key_Y, self.trim_btn),
-                            (Qt.Key.Key_F, self.ruler_btn), (Qt.Key.Key_G, self.axis_btn),
-                            (Qt.Key.Key_S, self.start_btn), (Qt.Key.Key_E, self.end_btn),
-                            (Qt.Key.Key_Z, self.find_btn), (Qt.Key.Key_R, self.mark_btn),
-                            (Qt.Key.Key_C, self.circle_btn), (Qt.Key.Key_T, self.track_btn),
-                            (Qt.Key.Key_P, self.plots_btn), (Qt.Key.Key_V, self.clear_obj_btn),
-                            (Qt.Key.Key_D, self.remove_obj_btn), (Qt.Key.Key_M, self.move_obj_btn)):
-            QShortcut(QKeySequence(key), self, button.click)
-        # [ and ] shrink and grow the selected object by a pixel (its size line does it by dragging)
-        QShortcut(QKeySequence(Qt.Key.Key_BracketLeft), self, lambda: self.resize_selected(-1))
-        QShortcut(QKeySequence(Qt.Key.Key_BracketRight), self, lambda: self.resize_selected(1))
-        for index, key in enumerate((Qt.Key.Key_1, Qt.Key.Key_2, Qt.Key.Key_3, Qt.Key.Key_4)):
-            QShortcut(QKeySequence(key), self, lambda i=index: self.set_speed(i))
+        # The keys (keybinds.py; the Settings window changes them). A key with a button acts as pressing it
+        # (a disabled button does nothing), and the button shows it
+        for key, slot in (("back", lambda: self._step(-1)), ("forward", lambda: self._step(1)),
+                          ("cancel", self._cancel_tool), ("play", self._space),
+                          # The selected object by a pixel (its size line does it by dragging)
+                          ("shrink", lambda: self.resize_selected(-1)), ("grow", lambda: self.resize_selected(1)),
+                          ("fit", self.view.fit), ("zoom_in", lambda: self.view.zoom_by(1.25)),
+                          ("zoom_out", lambda: self.view.zoom_by(1 / 1.25)),
+                          ("delete_point_2", self.delete_point_btn.click)):   # A Mac's Delete key
+            keybinds.shortcut(key, self, slot)
+        for key, button in (("import", self.import_btn), ("trim", self.trim_btn), ("ruler", self.ruler_btn),
+                            ("axis", self.axis_btn), ("start", self.start_btn), ("end", self.end_btn),
+                            ("find", self.find_btn), ("mark", self.mark_btn), ("circle", self.circle_btn),
+                            ("track", self.track_btn), ("plots", self.plots_btn), ("clear", self.clear_obj_btn),
+                            ("remove", self.remove_obj_btn), ("move", self.move_obj_btn),
+                            ("follow", self.follow_btn), ("trail", self.trail_btn),
+                            ("sidebar", self.sidebar_btn), ("delete_point", self.delete_point_btn),
+                            ("mark_point", self.mark_point_btn)):
+            keybinds.shortcut(key, self, button.click)
+            keybinds.label(button, lambda k=key: keybinds.hint(k))
+        for index in range(len(SPEEDS)):
+            keybinds.shortcut(f"speed_{index + 1}", self, lambda i=index: self.set_speed(i))
+        keybinds.label(self.speed_btn, keybinds.speed_hint)
         self.seek.sliderPressed.connect(self._pause)  # Scrubbing stops playback
-        QShortcut(QKeySequence("Ctrl+0"), self, self.view.fit)  # Cmd 0 on macOS, as in the Tk app
-        QShortcut(QKeySequence("Ctrl+="), self, lambda: self.view.zoom_by(1.25))
-        QShortcut(QKeySequence("Ctrl+-"), self, lambda: self.view.zoom_by(1 / 1.25))
         # Every button flashes a red outline when pressed, by mouse or by its key, so the press is seen
         self._flash_timers: dict[QPushButton, QTimer] = {}
         for button in self.findChildren(QPushButton):
@@ -341,11 +364,12 @@ class MainWindow(QMainWindow):
         self._title()
 
     @staticmethod
-    def _action(menu, text: str, slot, shortcut: str | None = None) -> QAction:
+    def _action(menu, text: str, slot, key: str | None = None) -> QAction:
+        """A menu item; `key` is its id in keybinds.py."""
         action = QAction(text, menu)
         action.triggered.connect(slot)
-        if shortcut:
-            action.setShortcut(QKeySequence(shortcut))
+        if key:
+            keybinds.action(action, key)
         menu.addAction(action)
         return action
 
@@ -613,10 +637,10 @@ class MainWindow(QMainWindow):
         if self.ruler is not None:
             r = self.ruler
             ruler = {"p1": [r.p1.x(), r.p1.y()], "p2": [r.p2.x(), r.p2.y()],
-                     "real_length": r.real_length, "unit": r.unit}
+                     "real_length": r.real_length, "real_length_err": r.real_length_err, "unit": r.unit}
         objects = [{"number": o.number, "circle": o.circle, "outline": o.outline, "marked": list(o.marked),
                     "marked_frame": o.marked_frame, "changed": o.changed,
-                    "tracked_with": _run_to_json(o.tracked_with),
+                    "trail": o.trail_shown, "tracked_with": _run_to_json(o.tracked_with),
                     "boxes": {str(f): (list(b) if b is not None else None)
                               for f, b in o.boxes.items()} if boxes else None}
                    for o in self.objects]
@@ -638,22 +662,83 @@ class MainWindow(QMainWindow):
             entry["boxes"] = dict(obj.boxes)
         return state
 
-    def revert_to(self, n: int) -> bool:
-        """Goes back to the history's event n (logged as an event, so it can be undone too)."""
+    def undo(self) -> bool:
+        """Cmd+Z (Ctrl+Z): takes back the latest change still in effect; again, the one before it. A
+        deleted point's frame is shown again; otherwise the picture stays on its frame."""
+        if self.job is not None:
+            self.statusBar().showMessage("Stop tracking before undoing")
+            return False
+        found = self.history.undo_target()
+        if found is None:
+            self.statusBar().showMessage("Nothing to undo")
+            return False
+        base, event = found
+        frame = event.params.get("frame") if event.op in ("delete_point", "mark_point") else None
+        if frame is None:
+            frame = self.seek.value()
+        if not self.history.step(lambda: self.revert_to(base, frame, f"Undid {event.text}"), event):
+            return False
+        self.statusBar().showMessage(f"Undid #{event.n}: {event.text}")
+        return True
+
+    def redo(self) -> bool:
+        """Cmd+Shift+Z (Ctrl+Shift+Z): puts back what the latest undo took away; again, the one before
+        it. A new change ends that. A point deleted again has its frame shown."""
+        if self.job is not None:
+            self.statusBar().showMessage("Stop tracking before redoing")
+            return False
+        found = self.history.redo_target()
+        if found is None:
+            self.statusBar().showMessage("Nothing to redo")
+            return False
+        n, event = found
+        frame = event.params.get("frame") if event.op in ("delete_point", "mark_point") else None
+        if frame is None:
+            frame = self.seek.value()
+        if not self.history.step(lambda: self.revert_to(n, frame, f"Redid {event.text}")):
+            return False
+        self.statusBar().showMessage(f"Redid #{event.n}: {event.text}")
+        return True
+
+    def _show_edit_menu(self) -> None:
+        """Undo and Redo are grayed out, in the open menu, when there is nothing for them to do."""
+        idle = self.job is None
+        self.undo_action.setEnabled(idle and self.history.undo_target() is not None)
+        self.redo_action.setEnabled(idle and self.history.redo_target() is not None)
+
+    def _edit_menu_hidden(self) -> None:
+        """A grayed out action's key does nothing: with the menu closed, both keys always work (and
+        say in the status bar when there is nothing to do)."""
+        self.undo_action.setEnabled(True)
+        self.redo_action.setEnabled(True)
+
+    def revert_to(self, n: int, frame: int | None = None, text: str | None = None) -> bool:
+        """Goes back to the history's event n (logged as an event, so it can be undone too), on the
+        frame it was on, or `frame`. The selected object stays selected, if it is there then."""
         if self.job is not None:
             self.statusBar().showMessage("Stop tracking before going back in the history")
             return False
-        snap = self.history.revert_target(n)
+        snap = self.history.revert_target(n, text)
         if snap is None:
             return False
+        if frame is not None:
+            snap = dict(snap, frame=frame)
+        selected = self._selected_object()
+        marking = self.view.tool == TOOL_POINT and not self._point_once
         self.history.paused = True   # Putting the snapshot back is the revert event, not more events
         try:
             self._pause()
             self._clear_setup()
             self.seek.setRange(0, max(0, self.source.fcount - 1))
             self._apply_state(snap)
+            if selected is not None:
+                again = next((o for o in self.objects if o.number == selected.number), None)
+                if again is not None:
+                    self._refresh_objects(select=again)
         finally:
             self.history.paused = False
+        if marking:
+            self.start_point()   # A wrong click undone: marking goes on, on its frame
         self._dirty = True
         self._title()
         closed = " Plots whose data changed were closed (Plots opens them again)." \
@@ -663,8 +748,11 @@ class MainWindow(QMainWindow):
 
     def _data_keys(self) -> dict:
         """Each object's measured track as a key (object number -> key): a plot drawn from other
-        data (an older track, other axes or scale) is stale."""
-        return {number: (len(t), round(float(xy.sum()), 6)) for number, _, t, xy in self._measured()}
+        data (an older track, other axes or scale, other errors) is stale."""
+        return {number: self._data_key(t, xy) for number, _, t, xy in self._measured()}
+
+    def _data_key(self, t, xy) -> tuple:
+        return (len(t), round(float(xy.sum()), 6), *(round(e, 9) for e in self.measurement_errors()))
 
     def _close_stale_plots(self) -> int:
         """Closes the plots that no longer show their object's data. Returns how many."""
@@ -727,7 +815,8 @@ class MainWindow(QMainWindow):
         if rl:
             self._add_ruler(QPointF(*rl["p1"]), QPointF(*rl["p2"]))
             if rl["real_length"] is not None:
-                self.ruler.set_length(rl["real_length"], rl["unit"])
+                self.ruler.set_length(rl["real_length"], rl["unit"],
+                                      rl.get("real_length_err") or 0.0)   # Older projects have none
         for o in state.get("objects", []):
             obj = TrackedObject(o["number"], QRectF(*o["marked"]), o["marked_frame"],
                                 self.view.picture, bool(o.get("circle", False)),
@@ -737,6 +826,7 @@ class MainWindow(QMainWindow):
                          for f, b in o["boxes"].items()}
             obj.changed = bool(o.get("changed", True))
             obj.tracked_with = _run_from_json(o.get("tracked_with"))
+            obj.show_trail(bool(o.get("trail", True)))
             obj.draw_trail()
             self.objects.append(obj)
         self._refresh_objects()
@@ -763,8 +853,14 @@ class MainWindow(QMainWindow):
         t2 = time.perf_counter()
         for obj in self.objects:
             obj.show_frame(index)
+        self._frame_shown(index)
         self.frame_label.setText(self.frame_text(index))
         self.draw_label.setText(f"decode {(t1 - t0) * 1000:.0f} ms, upload {(t2 - t1) * 1000:.0f} ms")
+
+    def _frame_shown(self, index: int) -> None:
+        """The frame drawn changed: Follow moves the view, and Delete Point may or may not apply."""
+        self._follow_object(index)
+        self._update_point_button(index)
 
     def _step(self, delta: int) -> None:
         self._pause()  # Stepping by hand stops playback
@@ -781,7 +877,7 @@ class MainWindow(QMainWindow):
         self.set_speed((self._speed + 1) % len(SPEEDS))
 
     def set_speed(self, index: int) -> None:
-        """Sets the speed to SPEEDS[index]; keys 1 to 4 choose 25, 50, 100 and 150 percent."""
+        """Sets the speed to SPEEDS[index]; keys 1 to 6 choose 25, 50, 100, 150, 200 and 300 percent."""
         if not self.speed_btn.isEnabled():
             return
         self._flash(self.speed_btn)
@@ -886,15 +982,18 @@ class MainWindow(QMainWindow):
     def start_ruler(self) -> None:
         self._end_tools()
         self.trim_row.hide()
+        placed = ""
         if self.ruler is None:
             size = self.view.picture.boundingRect()
             centre = size.center()
             half = 0.15 * size.width()
             self._add_ruler(QPointF(centre.x() - half, centre.y()),
                             QPointF(centre.x() + half, centre.y()))
+            self._touch("ruler")   # So that Undo can take it away
+            placed = "Placed the ruler. "   # Starts the event's text too
         self.ruler.set_editable(True)
         self.ruler_panel.show()
-        self.statusBar().showMessage("Drag the ends or the bar. Double-click the ruler, or Set "
+        self.statusBar().showMessage(placed + "Drag the ends or the bar. Double-click the ruler, or Set "
                                      "Length, to give its real length. Apply Ruler when done")
 
     def _add_ruler(self, p1: QPointF, p2: QPointF) -> None:
@@ -913,27 +1012,30 @@ class MainWindow(QMainWindow):
             text = (f"Ruler: {r.px_length():.0f} picture pixels. Double-click it, or Set Length, "
                     "to give its real length")
         else:
-            text = f"Ruler: {r.label_text()}. One picture pixel is {r.scale():.4g} {r.unit_label()}"
+            text = f"Ruler: {r.label_text()}. One picture pixel is {r.scale():.4g} {r.unit_label()} " \
+                   f"(± {100 * self.measurement_errors()[1]:.2g}%)"
         self.statusBar().showMessage(text)
 
     def set_ruler_length(self) -> None:
         if self.ruler is None:
             return
         r = self.ruler
-        current = f"{r.real_length:g} {r.unit}".strip() if r.real_length is not None else ""
+        error = f" ± {r.real_length_err:g}" if r.real_length_err else ""
+        current = f"{r.real_length:g}{error} {r.unit}".strip() if r.real_length is not None else ""
         text, ok = QInputDialog.getText(
             self, "Scale Calibration",
-            "Enter the real-world length this ruler represents, with its unit (e.g. 50 cm):",
+            "Enter the real-world length this ruler represents, with its unit, "
+            "and its uncertainty if known (e.g. 58.42 ± 0.25 cm, or 58.42 +/- 0.25 cm):",
             QLineEdit.EchoMode.Normal, current)
         if not ok:
             return
         try:
-            value, unit = parse_length(text)
+            value, error, unit = parse_length_uncertainty(text)
         except ValueError as e:
             QMessageBox.warning(self, "Scale Calibration",
-                                f"{e}.\nEnter a length such as 50 or 50 cm.")
+                                f"{e}.\nEnter a length such as 50, 50 cm or 58.42 ± 0.25 cm.")
             return
-        r.set_length(value, unit)
+        r.set_length(value, unit, error)
 
     def auto_ruler(self) -> None:
         """Moves the ends onto the edges of the object the ruler lies along (core.autoruler)."""
@@ -1113,6 +1215,14 @@ class MainWindow(QMainWindow):
         if start >= end:
             QMessageBox.information(self, "Track", "Move to a frame before the end first.")
             return
+        # An object with no point on this frame has nowhere to start from: it is marked first
+        self._draw_pending()
+        missing = [o for o in self.objects if o.box_at(start) is None]
+        if missing and (self._selected_object() in missing or len(missing) == len(self.objects)):
+            if self._selected_object() not in missing:
+                self._refresh_objects(select=missing[0])
+            self.start_point(why="Track needs a point to start from. ")
+            return
         if not self.ask_track_method:
             self.start_track(self.track_method, self.track_options.get(self.track_method))
             return
@@ -1141,13 +1251,21 @@ class MainWindow(QMainWindow):
                 f"Nothing to track: every object is already tracked from {self.frame_text(start)} with "
                 f"{BY_KEY[method].title}. Move or resize an object, or pick another method, to track again")
             return
+        # One with no point on this frame (deleted, lost) has nowhere to start from: it keeps its track. On the
+        # frame it was marked on, that mark still serves (an agent's track starts there)
+        at = {o.number: o.box_at(start) or (o.marked if start == o.marked_frame else None) for o in todo}
+        self._no_start = [o.number for o in todo if at[o.number] is None]
+        todo = [o for o in todo if at[o.number] is not None]
+        if not todo:
+            self.statusBar().showMessage(f"No object has a point on {self.frame_text(start)} to track from: "
+                                         "Mark Point puts one where you click")
+            return
         # Each object starts from its box as shown on this frame (the marked box, or where the last
         # run had it here, or where the user moved it), so tracking can be restarted from any
         # frame. Its track before this frame is kept: only the part from here on is tracked again
         boxes, outlines = [], []
         for obj in todo:
-            r = obj.rect.rect()
-            boxes.append((r.x(), r.y(), r.width(), r.height()))
+            boxes.append(tuple(at[obj.number]))
             outlines.append(obj.outline)
             obj.keep_before(start, first=self.trim[0] if self.trim else 0)
             obj.restart_frame = None
@@ -1285,6 +1403,7 @@ class MainWindow(QMainWindow):
         self.view.show_frame(frame, index)
         for obj in self.objects:
             obj.show_frame(index)
+        self._frame_shown(index)
         self.seek.blockSignals(True)  # Moves the bar without seeking again
         self.seek.setValue(index)
         self.seek.blockSignals(False)
@@ -1299,7 +1418,7 @@ class MainWindow(QMainWindow):
         lost = sum(1 for o in ran for f, b in o.boxes.items() if f >= start and b is None)   # This run's
         for obj in ran:
             obj.changed = not completed   # A stopped run's objects are tracked again next time
-        kept = len(self.objects) - len(ran)
+        kept = len(self.objects) - len(ran) - len(self._no_start)
         self.last_track = {"frames": done, "lost": lost, "s": round(took, 1), "completed": completed}
         self._touch("track", {"method": self.track_method_used, "completed": completed})
         closed = self._close_stale_plots()   # Plots of the old track
@@ -1308,6 +1427,8 @@ class MainWindow(QMainWindow):
             f"({done / max(took, 1e-6):.0f} frames/s) with {self._track_method_title}, "
             f"{len(ran)} object(s), {lost} lost frame(s)"
             + (f"; {kept} unchanged object(s) kept their tracks" if kept else "")
+            + (f"; not tracked, with no point on frame {start}: object {', '.join(map(str, self._no_start))}"
+               if self._no_start else "")
             + ("; plots of the old track were closed (Plots opens them again)" if closed else ""))
 
     def _on_track_failed(self, message: str) -> None:
@@ -1345,6 +1466,15 @@ class MainWindow(QMainWindow):
     # --- Measurements, plots and export ----------------------------------------------------------
     def _unit(self) -> str:
         return self.ruler.unit_label() if self.ruler is not None else "px"
+
+    def measurement_errors(self) -> tuple[float, float]:
+        """(every position's random error per axis, in the measurements' unit; the length scale's
+        relative error). The first is the Settings' tracking error in picture pixels; the second is the
+        ruler's typed uncertainty and the placing of its two ends (to the same pixel error)."""
+        pixels = float(app_settings.shared().get("point_error_px"))
+        if self.ruler is None:
+            return pixels, 0.0
+        return pixels * self.ruler.scale(), self.ruler.scale_rel_err(pixels)
 
     def _measured(self) -> list:
         """(object number, frames, times in s, physical (x, y)) for each object with tracked
@@ -1386,12 +1516,14 @@ class MainWindow(QMainWindow):
             if not kinds:
                 return []
         self._close_stale_plots()   # An open plot of older data is replaced, not brought up
+        point_err, scale_rel = self.measurement_errors()
         open_now = {(w.number, w.kind): w for w in self.plot_windows()}
         shown = []
         for number, _, t, xy in series:
             todo = [k for k in kinds if (number, k) not in open_now]
-            for window in open_plots(number, t, xy, self._unit(), todo, self.source.path):
-                window.data_key = (len(t), round(float(xy.sum()), 6))   # As _data_keys
+            for window in open_plots(number, t, xy, self._unit(), todo, self.source.path,
+                                     point_err=point_err, scale_rel=scale_rel):
+                window.data_key = self._data_key(t, xy)
                 self._plot_windows.append(window)
                 window.on_saved = lambda message, w=window: self._plot_saved(w, message)
                 if window.fit_panel is not None:
@@ -1490,7 +1622,7 @@ class MainWindow(QMainWindow):
         # No questions: every object, next to the video, named after it
         path = project_file.output_path(self.source.path, "_data", ".csv")
         try:
-            export_csv(path, series, self._unit())
+            export_csv(path, series, self._unit(), *self.measurement_errors())
         except OSError as e:
             QMessageBox.warning(self, "Export Data", f"The data could not be saved:\n{e}")
             return None
@@ -1510,18 +1642,34 @@ class MainWindow(QMainWindow):
         self.move_obj_btn.setToolTip("Drag anywhere on the picture to move the selected object; "
                                      "drag the knob on its line, or press [ and ], to resize it")
         self.move_obj_btn.toggled.connect(self._move_mode)
+        self.follow_btn = KeyButton("Follow", "o")
+        self.follow_btn.setCheckable(True)
+        self.follow_btn.setToolTip("Keep the selected object in the middle of the view on every frame "
+                                   "(zoom in to see it close up). Where it is lost, the view stays put")
+        self.follow_btn.toggled.connect(self._follow_mode)
+        self.trail_btn = KeyButton("Show Trail", "l")
+        self.trail_btn.setCheckable(True)
+        self.trail_btn.setToolTip("Show or hide the selected object's trail")
+        self.trail_btn.clicked.connect(self._trail_clicked)
+        self.delete_point_btn = KeyButton("Delete Point", "Del")
+        self.delete_point_btn.setToolTip("Delete the selected object's tracked point on the frame shown "
+                                         "(Cmd+Z, or Ctrl+Z, brings it back)")
+        self.delete_point_btn.clicked.connect(self.delete_point)
+        self.mark_point_btn = KeyButton("Mark Point", "x")
+        self.mark_point_btn.setCheckable(True)
+        self.mark_point_btn.setToolTip("Click on the picture to put the selected object's point there (a new one, "
+                                       "or in place of the one it has); each click goes on to the next frame")
+        self.view.tool_changed.connect(lambda tool: self.mark_point_btn.setChecked(tool == TOOL_POINT))
+        self.mark_point_btn.clicked.connect(self.start_point)
         self.clear_obj_btn = KeyButton("Clear Track", "v")
         self.remove_obj_btn = KeyButton("Remove", "d")
         self.remove_all_btn = QPushButton("Remove All")
         self.clear_obj_btn.clicked.connect(self.clear_object_track)
         self.remove_obj_btn.clicked.connect(self.remove_object)
         self.remove_all_btn.clicked.connect(self.remove_all_objects)
-        for button in (self.move_obj_btn, self.clear_obj_btn, self.remove_obj_btn, self.remove_all_btn):
+        for button in (self.move_obj_btn, self.follow_btn, self.trail_btn, self.delete_point_btn,
+                       self.mark_point_btn, self.clear_obj_btn, self.remove_obj_btn, self.remove_all_btn):
             layout.addWidget(button)
-        for key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):  # Backspace is Delete on a Mac
-            shortcut = QShortcut(QKeySequence(key), self.object_list)
-            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-            shortcut.activated.connect(self.remove_object)
         dock = QDockWidget("Objects", self)
         dock.setWidget(panel)
         dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable |
@@ -1633,6 +1781,8 @@ class MainWindow(QMainWindow):
         selected = self._selected_object()
         for obj in self.objects:
             obj.set_selected(obj is selected, movable=obj is selected and not busy)
+        if self.view.tool == TOOL_POINT and (busy or selected is not self._point_obj or not selected.boxes):
+            self.view.set_tool(TOOL_NONE)   # It was placing another object, or its track was cleared
         has_selection = selected is not None
         self.move_obj_btn.setEnabled(has_selection and not busy)
         if self.move_obj_btn.isChecked() and (not has_selection or busy):
@@ -1640,6 +1790,178 @@ class MainWindow(QMainWindow):
         self.clear_obj_btn.setEnabled(has_selection and not busy)
         self.remove_obj_btn.setEnabled(has_selection and not busy)
         self.remove_all_btn.setEnabled(bool(self.objects) and not busy)
+        self.follow_btn.setEnabled(has_selection or self.follow_btn.isChecked())
+        self.trail_btn.setEnabled(has_selection and not busy)
+        self.trail_btn.setChecked(has_selection and selected.trail_shown)
+        self._frame_shown(self.seek.value())
+
+    def _update_point_button(self, index: int) -> None:
+        """Delete Point needs a selected object with a tracked point on the frame shown, and no run; Mark
+        Point, a tracked one."""
+        obj = self._selected_object()
+        self.mark_point_btn.setEnabled(obj is not None and self.job is None and bool(obj.boxes))
+        self.delete_point_btn.setEnabled(obj is not None and self.job is None and
+                                         obj.boxes.get(index) is not None)
+
+    def delete_point(self) -> None:
+        """Deletes the selected object's point on the frame shown. Each is a history event of its own,
+        so Undo brings them back one at a time. The object does not count as changed: Track with the
+        same settings leaves it, and its deleted points, alone."""
+        self._pause()
+        self._draw_pending()   # The frame asked for last is the one shown
+        obj, frame = self._selected_object(), self.seek.value()
+        if obj is None or self.job is not None or obj.boxes.get(frame) is None:
+            return
+        self.history.flush()   # A change just before (a drag) is its own event
+        obj.delete_point(frame)
+        obj.show_frame(frame)
+        self._refresh_objects()
+        self._touch("delete_point", {"n": obj.number, "frame": frame})
+        closed = self._close_stale_plots()
+        self.statusBar().showMessage(f"Deleted object {obj.number}'s point on frame {frame}. Mark Point "
+                                     "puts it where you click"
+                                     + ("; plots of the old track were closed" if closed else ""))
+        self.history.flush()
+
+    _point_obj: TrackedObject | None = None   # The object Mark Point is placing
+
+    _point_once = False   # It is for Track, which starts on this frame: one click, and the frame stays
+
+    def start_point(self, _checked: bool = False, why: str = "") -> None:
+        """Mark Point (X): the selected object's outline follows the mouse; a click puts the object there on
+        the frame shown (in place of its point, if it has one) and goes one frame forward, ready for the
+        next click. Escape, or Mark Point again, ends it. The outline is as big as on the nearest tracked
+        frame. With `why` (Track needs a point), one click ends it, on the same frame."""
+        if self.view.tool == TOOL_POINT and not why:
+            self._cancel_tool()
+            return
+        self._pause()
+        self._draw_pending()   # The frame asked for last is the one shown
+        obj, frame = self._selected_object(), self.seek.value()
+        if obj is None or self.job is not None or not obj.boxes:
+            self.mark_point_btn.setChecked(False)
+            return
+        self._end_tools()
+        self.trim_row.hide()
+        ghost = OutlineItem(QRectF(0, 0, *obj.size_near(frame)), self.view.picture, obj.circle, obj.outline)
+        pen = QPen(QColor(obj.color), 2, Qt.PenStyle.DashLine)
+        pen.setCosmetic(True)
+        ghost.setPen(pen)
+        ghost.setZValue(5)
+        self._point_obj, self._point_once = obj, bool(why)
+        self.view.start_point(ghost)
+        self.statusBar().showMessage(f"{why}Click where object {obj.number} is on frame {frame} "
+                                     f"([ and ] resize it, Escape {'to cancel' if why else 'when done'})")
+
+    def _mark_point(self, box: QRectF) -> None:
+        """Mark Point's click: the object's point on this frame, then the next frame. Each is a history
+        event of its own, as Delete Point's is."""
+        self._pause()
+        obj, frame = self._point_obj, self.seek.value()
+        last = frame >= self.seek.maximum()
+        if self._point_once or last:
+            self.view.set_tool(TOOL_NONE)
+        self.history.flush()
+        obj.boxes[frame] = (box.x(), box.y(), box.width(), box.height())
+        obj.changed = True
+        obj.restart_frame = frame
+        obj.draw_trail()
+        obj.show_frame(frame)
+        self._refresh_objects()
+        self._touch("mark_point", {"n": obj.number, "frame": frame})
+        closed = self._close_stale_plots()
+        text = f"Marked object {obj.number} on frame {frame}" + \
+            ("; plots of the old track were closed" if closed else "")
+        self.statusBar().showMessage(text)
+        self.history.flush()   # With that text
+        if self._point_once:
+            self.statusBar().showMessage(f"{text}. Track goes on from here")
+        elif last:
+            self.statusBar().showMessage(f"{text}, the last one")
+        else:
+            self._step(1)
+            self._draw_pending()   # At once: the next click is on the frame seen
+            self.view.set_tool(TOOL_POINT)   # The cross again (the refreshed object set its own cursor)
+            self.statusBar().showMessage(f"{text}. Now frame {frame + 1} (Escape when done)")
+
+    def _follow_mode(self, on: bool) -> None:
+        self.view.set_following(on)
+        self._follow_object(self.seek.value())
+        self._update_object_buttons()
+
+    def _follow_object(self, index: int) -> None:
+        """With Follow on, the view's middle goes to the selected object on this frame."""
+        if not self.follow_btn.isChecked():
+            return
+        obj = self._selected_object()
+        if obj is None:
+            return
+        if obj.boxes:
+            centre = obj.centre(index)
+        else:
+            x, y, w, h = obj.marked
+            centre = (x + w / 2, y + h / 2)
+        if centre is not None:
+            self.view.follow(QPointF(*centre))
+
+    def _trail_clicked(self, on: bool) -> None:
+        obj = self._selected_object()
+        if obj is None:
+            return
+        obj.show_trail(on)
+        self._touch("trail", {"n": obj.number, "shown": on})
+        self.statusBar().showMessage(f"Object {obj.number}'s trail is {'shown' if on else 'hidden'}")
+
+    def _look_changed(self, key: str) -> None:
+        if key in app_settings.LOOKS:
+            for obj in self.objects:
+                obj.restyle()
+
+    def toggle_sidebar(self) -> None:
+        """Shows or hides the panels on the right (objects, history, assistant)."""
+        docks = (self.object_dock, self.history_dock, self.assistant_dock)
+        show = all(dock.isHidden() for dock in docks)
+        if not show and not self._dragging_docks:
+            self._dock_width = self._right_docks_width()
+        for dock in docks:
+            dock.setVisible(show)
+        self.sidebar_btn.setText("Hide Sidebar" if show else "Show Sidebar")
+        if show and self._dock_width:
+            right = self._right_docks()
+            self.resizeDocks(right, [self._dock_width] * len(right), Qt.Orientation.Horizontal)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._start_width:   # The first time only: wide enough for all the panels' texts
+            width, self._start_width = self._start_width, 0
+            right = self._right_docks()
+            self.resizeDocks(right, [width] * len(right), Qt.Orientation.Horizontal)
+
+    def _right_docks(self) -> list:
+        """The panels docked on the right (not those moved elsewhere, floating or hidden)."""
+        return [d for d in (self.object_dock, self.history_dock, self.assistant_dock)
+                if not d.isFloating() and not d.isHidden()
+                and self.dockWidgetArea(d) == Qt.DockWidgetArea.RightDockWidgetArea]
+
+    def _right_docks_width(self) -> int:
+        return max((d.width() for d in self._right_docks()), default=0)
+
+    def event(self, event) -> bool:
+        """The edge between the picture and the docks is Qt's own to drag (its events come here). Let go
+        of at the window's right side, it hides the docks; Show Sidebar brings them back as wide as before."""
+        kind = event.type()
+        if kind == event.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            docks = self._right_docks()
+            x = event.position().x()
+            if docks and self.centralWidget().geometry().right() < x < min(d.x() for d in docks):
+                self._dragging_docks = True
+                self._dock_width = self._right_docks_width()
+        handled = super().event(event)
+        if kind == event.Type.MouseButtonRelease and getattr(self, "_dragging_docks", False):
+            if event.position().x() >= self.width() - COLLAPSE_AT and self._right_docks():
+                self.toggle_sidebar()
+            self._dragging_docks = False
+        return handled
 
     def _object_dragged(self, obj: TrackedObject, box) -> None:
         """The user dragged a selected object's box on the picture. Before tracking, that moves where
@@ -1694,6 +2016,9 @@ class MainWindow(QMainWindow):
     def resize_selected(self, pixels: float) -> None:
         """[ and ]: the selected object a pixel smaller or bigger (in radius), about its centre."""
         obj = self._selected_object()
+        if self.view.ghost is not None:   # Mark Point: the outline about to be placed
+            self.view.resize_ghost(pixels)
+            return
         if obj is None or self.job is not None or not obj.rect.isVisible():
             return
         obj.resize_by(pixels)
