@@ -21,8 +21,8 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QListWidget, QListWidgetItem
 
 COMMIT_MS = 300  # A change is committed once no other came for this long (drags make one event)
-ACTIONS = ("open", "export_csv", "save_plots", "save_project", "plots", "revert", "copy_setup", "note")
-KEEP_REDO = ("save_plots", "export_csv", "save_project", "plots", "note")   # Change no setup: Redo still applies
+ACTIONS = ("open", "export_csv", "save_strip", "save_plots", "save_project", "plots", "revert", "copy_setup", "note")
+KEEP_REDO = ("save_plots", "save_strip", "export_csv", "save_project", "plots", "note")   # Change no setup: Redo still applies
 COOKBOOK_OPS = ("save_plots", "export_csv", "save_project")   # The saves and exports: kept with the project, for recipes
 
 

@@ -34,7 +34,11 @@ Auto Ruler is in item 2 because it is the ruler's own snap: the logic is the par
 - [x] Sidebar collapsed by dragging its edge; opacity and colour of every overlay (Display page)
 - [x] Mark Point, clicking through the frames; Track never starts from a deleted point's old box
 - [x] Upscaled rendering of the overlays, if turned on (Display page)
-- [x] Motion blur option. [ ] Not yet checked on real footage (AR Water 1034 Trial 1 is the trial to try)
+- [x] Motion blur option, checked on real footage (seven P440 trials): the shutter is measured with the marked-size fit
+- [x] Marked-size centre fit ("Keep the ball at its marked size"), off by default
+- [x] Frame Strip (H): evenly spaced frames side by side, with its own settings
+- [x] Marked-size fit for NanoTrack's tracks too (centre, marked size and blur options)
+- [ ] A ball hidden at the lows (tape, the stand): the fit leaves those frames as the tracker had them
 
 ## Axes
 - [x] The axis lines run across the whole picture; the arrow tips, labels and rotate handle sit

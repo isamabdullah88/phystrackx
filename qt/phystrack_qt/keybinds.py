@@ -41,7 +41,7 @@ BINDS: list[Bind] = [
     *_group("Set up and track", [
         ("import", "Import Video", "I"), ("trim", "Trim", "Y"), ("ruler", "Place Ruler", "F"),
         ("axis", "Place Axis", "G"), ("mark", "Mark Rectangle", "R"), ("circle", "Mark Circle", "C"),
-        ("find", "Auto Object", "Z"), ("track", "Track", "T"), ("plots", "Plots", "P"),
+        ("find", "Auto Object", "Z"), ("track", "Track", "T"), ("plots", "Plots", "P"), ("strip", "Frame Strip", "H"),
         ("cancel", "End the tool in use", "Esc")]),
     *_group("Selected object", [
         ("move", "Move", "M"), ("follow", "Follow", "O"), ("trail", "Show Trail", "L"),

@@ -149,6 +149,8 @@ class MainWindow(QMainWindow):
         self.find_btn = KeyButton("Auto Object", "z")
         self.track_btn = KeyButton("Track", "t")
         self.plots_btn = KeyButton("Plots", "p")
+        self.strip_btn = KeyButton("Frame Strip", "h")
+        self.strip_btn.setToolTip("Pictures of the motion at evenly spaced frames, side by side in one image")
         self.export_btn = QPushButton("Export Data")
         self.start_btn = KeyButton("Video Start", "s")  # Bottom of the sidebar: jump to the trim
         self.end_btn = KeyButton("Video End", "e")
@@ -162,6 +164,7 @@ class MainWindow(QMainWindow):
                                (self.find_btn, self.start_auto),
                                (self.track_btn, self.toggle_track),
                                (self.plots_btn, lambda: self.show_plots()),   # Not clicked's bool as kinds
+                               (self.strip_btn, lambda: self.show_strip()),
                                (self.export_btn, self.export_data),
                                (self.start_btn, self.go_start),
                                (self.end_btn, self.go_end),
@@ -239,6 +242,7 @@ class MainWindow(QMainWindow):
         side.addWidget(self.candidate_panel)
         side.addWidget(self.track_btn)
         side.addWidget(self.plots_btn)
+        side.addWidget(self.strip_btn)
         side.addWidget(self.export_btn)
         side.addStretch()
         side.addWidget(self.start_btn)
@@ -247,7 +251,7 @@ class MainWindow(QMainWindow):
         self._show_speed()
         self.video_buttons = (self.trim_btn, self.ruler_btn, self.axis_btn, self.mark_btn,
                               self.circle_btn, self.find_btn, self.track_btn, self.plots_btn,
-                              self.export_btn, self.start_btn, self.end_btn, self.speed_btn)
+                              self.strip_btn, self.export_btn, self.start_btn, self.end_btn, self.speed_btn)
         for button in self.video_buttons:
             button.setEnabled(False)
 
@@ -346,7 +350,8 @@ class MainWindow(QMainWindow):
         for key, button in (("import", self.import_btn), ("trim", self.trim_btn), ("ruler", self.ruler_btn),
                             ("axis", self.axis_btn), ("start", self.start_btn), ("end", self.end_btn),
                             ("find", self.find_btn), ("mark", self.mark_btn), ("circle", self.circle_btn),
-                            ("track", self.track_btn), ("plots", self.plots_btn), ("clear", self.clear_obj_btn),
+                            ("track", self.track_btn), ("plots", self.plots_btn), ("strip", self.strip_btn),
+                            ("clear", self.clear_obj_btn),
                             ("remove", self.remove_obj_btn), ("move", self.move_obj_btn),
                             ("follow", self.follow_btn), ("trail", self.trail_btn),
                             ("sidebar", self.sidebar_btn), ("delete_point", self.delete_point_btn),
@@ -1612,6 +1617,28 @@ class MainWindow(QMainWindow):
         if window.fit_panel is not None:
             params.update(window.fit_panel.summary())
         self.history.log("save_plots", f"Saved plot {window.kind} of object {window.number}", params)
+
+    def show_strip(self):
+        """Opens the Frame Strip of the selected object's motion (the first tracked one's when it has
+        none), from its track's start, or over the trim when nothing is tracked. Returns its dialog."""
+        from .frame_strip import DEFAULTS, StripDialog, clear_end
+        self._end_tools()
+        self._pause()
+        selected = self._selected_object()
+        tracked = [o for o in (selected, *self.objects) if o is not None and len(track_series(o.boxes, 1)[0]) > 1]
+        boxes = dict(tracked[0].boxes) if tracked else {}
+        first, last = self.trim or (0, self.source.fcount - 1)
+        if tracked:
+            frames, centres = track_series(boxes, 1)
+            count = app_settings.shared().get("frame_strip").get("count", DEFAULTS["count"])
+            first, last = int(frames[0]), clear_end(frames, centres, count)
+        dialog = StripDialog(self, self.source, boxes, first, last)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.on_saved = lambda path: self.history.log(
+            "save_strip", f"Saved {os.path.basename(path)}", {"file": os.path.basename(path)})
+        dialog.finished.connect(lambda _: self._draw_pending())
+        dialog.open()   # Holds up this trial only, not the others
+        return dialog
 
     def export_data(self) -> str | None:
         """Writes every object's positions to CSV next to the video. Returns the path."""

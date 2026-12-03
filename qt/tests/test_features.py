@@ -1,6 +1,7 @@
 """
 The ruler's uncertainty and the points' error, the settings that go with them, deleting a point and
-undoing it, following an object, its trail, the sidebar, the thread limit, and the motion blur option.
+undoing it, following an object, its trail, the sidebar, the thread limit, the motion blur option, the marked-size
+fit, and the frame strip.
 
     ~/.venvs/phystrackx-qt/bin/python tests/test_features.py      (PHYSTRACK_QT_SHOW=1 to watch)
 """
@@ -15,7 +16,7 @@ os.environ["PHYSTRACK_QT_HOME"] = tempfile.mkdtemp()   # Its own settings file
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
-from PySide6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt  # noqa: E402
 from PySide6.QtGui import QKeySequence, QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
@@ -24,12 +25,14 @@ from core import PixelRect, threads  # noqa: E402
 from core import fit as fitting  # noqa: E402
 from core.units import parse_length_uncertainty  # noqa: E402
 from phystrack_qt import keybinds, settings, settings_dialog, video_view  # noqa: E402
+from phystrack_qt.frame_strip import StripDialog, is_row, valid  # noqa: E402
 from phystrack_qt.measure import derivative, derivative_gain, total_error  # noqa: E402
 from phystrack_qt.parent_imports import import_light  # noqa: E402
 from phystrack_qt.track_methods import BY_KEY, TrackDialog, engine_settings  # noqa: E402
 from test_tracking import RADIUS, ball_path, drag, make_clip  # noqa: E402
 
 cliptrack = import_light("experiments.rigid.cliptrack")
+ringfit = import_light("experiments.rigid.ringfit")
 
 
 def test_lengths() -> None:
@@ -460,9 +463,163 @@ def test_blur_and_threads() -> None:
     h.check("one thread gives the very same track", np.array_equal(one.centre, out.centre))
 
 
+def shiny_clip(shutter: float, n: int = 150) -> tuple:
+    """A small dark ball with strong highlights (a steel ball), swinging ever less in front of a lit tube,
+    averaged over the open shutter."""
+    r, rng = 12.0, np.random.default_rng(2)
+    yy, xx = np.mgrid[:520, :160].astype(np.float32)
+    back = 150 + 35 * np.exp(-((xx - 76) / 4) ** 2) - 25 * np.exp(-((xx - 98) / 2) ** 2)
+
+    def place(u: float) -> float:
+        return 260 + 190 * math.exp(-u / 60) * math.cos(2 * math.pi * u / 60)
+
+    frames, truth = [], np.array([(82.0, place(t)) for t in range(n)])
+    for t in range(n):
+        total = np.zeros_like(back)
+        for u in np.linspace(-0.5, 0.5, 25) * shutter:
+            y = place(t + u)
+            d = np.hypot(xx - 82, yy - y)
+            ball = 55 + 60 * np.clip(d / r, 0, 1) ** 2
+            ball = np.where(np.hypot(xx - 86, yy - y + 4) < 3.5, 255, ball)
+            ball = np.where(np.hypot(xx - 79, yy - y + 5) < 2, 230, ball)
+            a = np.clip(r + 0.5 - d, 0, 1)
+            total += back * (1 - a) + ball * a
+        frames.append(np.clip(total / 25 + rng.normal(0, 2, back.shape), 0, 255).astype(np.uint8))
+    return frames, truth, r
+
+
+def test_rim() -> None:
+    """The marked-size fit: its checkbox, and that it and the shutter it measures are right."""
+    method = BY_KEY["offline"]
+    h.check("off by default: the first fit stays", "ring_rim" not in engine_settings(method, {}))
+    on = engine_settings(method, {"rim": True, "centre": False})
+    h.check("ticked: it goes along, with the centre pass", on.get("ring_rim") is True and on["ring_centre"] is True, str(on))
+    d = TrackDialog(None, "offline", {}, 1, 100)
+    h.check("the dialog has it, unticked", not d.checks["rim"].isChecked() and d.checks["rim"].isEnabled())
+    d.checks["rim"].setChecked(True)
+    d.checks["blur"].setChecked(True)
+    h.check("the shutter starts at Measure", d.numbers["blur_shutter"].text() == "Measure"
+            and d.chosen()[1]["rim"] is True and d.chosen()[1]["blur_shutter"] == 0, str(d.chosen()))
+    d.deleteLater()
+
+    rng = np.random.default_rng(0)
+    for shutter in (0.5, 0.9):
+        frames, truth, r = shiny_clip(shutter)
+        start, status = truth + rng.normal(0, 2, truth.shape), np.ones(len(truth), int)
+
+        def error(blur, rim: bool) -> tuple[float, float, float]:
+            """(steady offset, scatter about it, radius): the steady part shifts the middle, not the motion."""
+            got, radius, _ = ringfit.ring_refine(frames, start, status, r, None, 1, None, blur, 0, rim=rim)
+            return float(np.hypot(*(got - truth).mean(axis=0))), float((got - truth).std(axis=0).max()), radius
+
+        measured, seen = ringfit.measured_shutter, []
+        ringfit.measured_shutter = lambda *a: seen.append(measured(*a)) or seen[-1]
+        try:
+            (rim, loose, radius), (old, old_loose, shrunk) = error((0.0, 2.0), True), error((0.5, 2.0), False)
+        finally:
+            ringfit.measured_shutter = measured
+        h.check(f"shutter {shutter}: the circle keeps its size and the centre is the ball's", rim < 1.0 and loose < min(0.6, 0.5 * old_loose)
+                and rim < 0.5 * old and abs(radius - r) < 0.15 * r + 0.1, f"{rim:.2f} px off, scatter {loose:.2f}, r {radius:.1f}; first fit {old:.2f} px, r {shrunk:.1f}")
+        h.check("the shutter is measured from the clip", len(seen) == 1 and abs(seen[0] - shutter) <= 0.15, str(seen))
+    empty = np.zeros((40, 2)) + 80
+    same, _, share = ringfit.ring_refine([np.full((160, 160), 90, np.uint8)] * 40, empty, np.ones(40, int), 12.0,
+                                         None, 1, None, (0.0, 2.0), 0, rim=True)
+    h.check("with no ball to see, the track stays as it was", share == 0 and np.array_equal(same, empty), str(share))
+
+
+def test_strip() -> None:
+    frames, truth, r = shiny_clip(0.2)
+    path = os.path.join(tempfile.mkdtemp(), "ball.mp4")
+    out = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), 30, (160, 520))
+    for f in frames:
+        out.write(cv2.cvtColor(f, cv2.COLOR_GRAY2BGR))
+    out.release()
+    w = h.window()
+    h.check("no strip without a video", not w.strip_btn.isEnabled())
+    w.load_video(path)
+    h.pump(lambda: w.source.has_proxy, 60)
+    d = w.show_strip()
+    h.check("with nothing tracked it shows the whole picture over the whole video",
+            (d.first.value(), d.last.value()) == (0, len(frames) - 1) and d.crop([]) == (0, 0, *w.source.size))
+    d.reject()
+    w._add_object(QRectF(truth[0][0] - r, truth[0][1] - r, 2 * r, 2 * r), "circle")
+    obj = w.objects[0]
+    for k, (x, y) in enumerate(truth):
+        obj.add(k, (x - r, y - r, 2 * r, 2 * r))
+    QTest.keyClick(w, Qt.Key.Key_H)
+    h.pump(timeout=0.2)
+    d = next((c for c in w.findChildren(StripDialog) if c.isVisible()), None)
+    h.check("h opens it", d is not None)
+    x, y, cw, ch = d.crop(truth)
+    h.check("the crop holds the whole motion and is narrow", y <= truth[:, 1].min() - r and y + ch >= truth[:, 1].max() + r
+            and cw < 120 and ch > 300, str((x, y, cw, ch)))
+    h.check("it starts with a swing that can be seen (ten pictures a period or more)", d.last.value() <= 20 * 60 / 10 + 5,
+            str(d.last.value()))
+    for key, value in (("count", 5), ("scale", 100), ("gap", 3)):
+        d.spins[key].setValue(value)
+    d.label.setCurrentIndex(d.label.findData("none"))
+    d.last.setValue(40)
+    saved = d.save()
+    image = cv2.imread(saved)
+    h.check("saved next to the video, the pictures side by side", os.path.basename(saved) == "ball_strip.png"
+            and image.shape == (ch, 5 * cw + 4 * 3, 3), f"{saved} {image.shape} {(cw, ch)}")
+    x, y, cw, ch = d.crop(truth)
+    # The ball is the dark disc in each picture, where the track has it on that picture's frame
+    found = [image[int(truth[k][1] - y), int(i * (cw + 3) + truth[k][0] - x) - 4].mean() for i, k in enumerate((0, 10, 20, 30, 40))]
+    h.check("each picture is its own frame", max(found) < 130, str(found))
+    h.check("a second save does not overwrite it", os.path.basename(d.save()) == "ball_strip 2.png")
+    h.check("the save is in the history", w.history.events[-1].op == "save_strip", w.history.events[-1].op)
+    kept = settings.shared().get("frame_strip")
+    h.check("its look is kept for the next one", kept["count"] == 5 and kept["gap"] == 3 and kept["label"] == "none", str(kept))
+    d._reset()
+    h.check("Reset puts it back", d.spins["count"].value() == 20 and settings.shared().get("frame_strip") == {})
+    d.auto.setChecked(False)
+    for spin, value in zip(d.crop_spins, (10, 20, 50, 60)):
+        spin.setValue(value)
+    d.draw()
+    h.check("a crop of one's own", d.image.shape[0] == 45 and d.crop(truth) == (10, 20, 50, 60), str(d.image.shape))
+    d.reject()
+    h.check("a motion across stacks the pictures", not is_row([(0, 0), (90, 5)], "auto") and is_row([(0, 0), (5, 90)], "auto"))
+    for bad in ({"count": 1}, {"count": "9"}, {"label": "x"}, {"gap_colour": "red"}, {"zzz": 1}, [], {"join": 1}):
+        h.check(f"a bad saved look is refused: {bad}", not valid(bad))
+    w._dirty = False
+    w.close()
+
+
+def test_nanotrack_rim() -> None:
+    """NanoTrack's track moved to the ball's outline afterwards, with the rim and blur options."""
+    frames, truth, r = shiny_clip(0.9, 90)
+    path = os.path.join(tempfile.mkdtemp(), "fast.mp4")
+    out = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), 30, (160, 520))
+    for f in frames:
+        out.write(cv2.cvtColor(f, cv2.COLOR_GRAY2BGR))
+    out.release()
+    h.check("NanoTrack offers the centre options", {"centre", "rim", "blur"} <= set(BY_KEY["nanotrack"].options))
+    w = h.window()
+    w.load_video(path)
+    h.pump(lambda: w.source.has_proxy, 60)
+    w._add_object(QRectF(truth[0][0] - r, truth[0][1] - r, 2 * r, 2 * r), "circle")
+    errors = {}
+    for name, options in (("plain", {}), ("rim", {"rim": True, "blur": True, "blur_shutter": 0.0})):
+        w.seek.setValue(0)
+        h.pump(timeout=0.1)
+        w.start_track("nanotrack", options)
+        h.pump(lambda: w.job is None, 120)
+        boxes = w.objects[0].boxes
+        got = np.array([[boxes[k][0] + boxes[k][2] / 2, boxes[k][1] + boxes[k][3] / 2] for k in range(len(truth))
+                        if boxes.get(k)])
+        found = [k for k in range(len(truth)) if boxes.get(k)]
+        errors[name] = (float(np.median(np.hypot(*(got - truth[found]).T))), len(found))
+    h.check("its track ends up on the ball's centre", errors["rim"][0] < 1.2 and errors["rim"][0] < errors["plain"][0]
+            and errors["rim"][1] == errors["plain"][1], str(errors))
+    w._dirty = False
+    w.close()
+
+
 if __name__ == "__main__":
     h.app()
-    for test in (test_lengths, test_errors, test_settings_window, test_keybinds, test_window, test_blur_option, test_blur_and_threads):
+    for test in (test_lengths, test_errors, test_settings_window, test_keybinds, test_window, test_blur_option, test_blur_and_threads,
+                 test_rim, test_strip, test_nanotrack_rim):
         print(test.__name__)
         test()
     h.finish()

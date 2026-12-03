@@ -73,7 +73,8 @@ def track_frames(frames, rect: PixelRect, engine: str = "blob", settings: dict |
     times a second). With the setting "ring_centre" true, each position is moved to the centre of
     the ball's round outline at the end (ringfit.py: a shiny ball's highlights, smeared by motion
     blur, pull a blob centre aside), and with "blur_correction" true, for the smear itself on the
-    frames where the ball moves fast ("blur_shutter", "blur_min_px": ringfit.blur_settings)."""
+    frames where the ball moves fast ("blur_shutter", "blur_min_px": ringfit.blur_settings).
+    "ring_rim" true takes ringfit's marked-size fit for both."""
     _run.progress, _run.partial = progress, partial
     values = settings or {}
     ring = bool(values.get("ring_centre"))
@@ -95,7 +96,8 @@ def track_frames(frames, rect: PixelRect, engine: str = "blob", settings: dict |
         start = time.process_time()
         _stage(RING_FROM, 1.0, "Finding the centres")
         out.centre, _, _ = ring_refine(frames, out.centre, out.status, _radius(sel), out.background,
-                                       MEASURED, _tick, blur_settings(values), LOST)
+                                       MEASURED, _tick, blur_settings(values), LOST,
+                                       rim=bool(values.get("ring_rim")))
         out.ms_per_frame += 1000 * (time.process_time() - start) / max(1, len(frames) - 1)
     if values.get("physics"):
         from experiments.rigid.physics import PhysicsSettings, refine

@@ -30,6 +30,7 @@ DEFAULTS = {
     "point_error_px": 0.5,     # Picture pixels: the random error of every tracked point, per axis
     "default_fit": "auto",     # The model a plot shows first ("auto" or a key of core.fit.MODELS)
     "max_threads": os.cpu_count() or 1,   # The most threads tracking may use
+    "frame_strip": {},         # The look of the Frame Strip: frame_strip.DEFAULTS' keys, those set
     "keybinds": {},            # The keys the user changed: keybinds.py id -> key ("": none)
 }
 MAX_TOKENS_RANGE = (100, 32768)
@@ -61,6 +62,9 @@ def _valid(key: str, value) -> bool:
         return number and 0 <= value <= POINT_ERROR_MAX
     if key == "keybinds":
         return isinstance(value, dict) and all(isinstance(x, str) for pair in value.items() for x in pair)
+    if key == "frame_strip":
+        from .frame_strip import valid   # Here: it imports this module
+        return valid(value)
     if key == "default_fit":
         return isinstance(value, str)   # Checked against core.fit's models where used (scipy loads late)
     return isinstance(value, type(DEFAULTS[key]))

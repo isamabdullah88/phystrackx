@@ -11,7 +11,7 @@ unseen variations / held-out scenes / synthetic balls on real lab footage):
     Blob tracker                       0.65 / 0.56 / 0.57 / 0.72
     NanoTrack                          fails the dirty-lens and cover scenes (most below 0.5)
 
-Options (blob and whole-clip methods):
+Options (blob and whole-clip methods; NanoTrack has the centre, rim and blur ones, applied after it runs):
 - background: take away the still background (a camera on a tripod), so static clutter that
   looks like the ball (lens dirt, the tube's edges, a clamp) no longer competes with it.
 - physics: after tracking, drop positions that jump off the motion for a frame or two, fill
@@ -20,9 +20,13 @@ Options (blob and whole-clip methods):
   smears them; this moves every position to the centre of the ball's round outline (the parent's
   experiments/rigid/ringfit.py; 2.2 px off before, 0.2 px after on Air Trial 2), and keeps the
   selection's offset where the outline is not clear.
+- rim: the same, by ringfit's other fit, which keeps near the size marked and looks for an edge that is
+  darker (or brighter) inside all round. On small shiny balls the first one shrinks onto the highlights
+  (7.8 px for a ball of 12.5). Off by default. It turns the centre option on.
 - blur: a fast ball is smeared along its path while the shutter is open; on the frames where that is
   long enough to matter, its smeared outline (and picture) is looked for instead. Two numbers go with
-  it (NUMBERS). It works through the centre option, which it turns on.
+  it (NUMBERS). It works through the centre option, which it turns on. With rim, the shutter can be
+  measured from the clip (blur_shutter 0).
 """
 
 from dataclasses import dataclass, field
@@ -50,6 +54,11 @@ OPTIONS = {
     "centre": ("Find the centre from the ball's round edge",
                "A shiny ball's highlights, smeared when it moves fast, pull the found centre aside by a "
                "few pixels; this fits a circle to the ball's outline on every frame instead."),
+    "rim": ("Keep the ball at its marked size",
+            "For a small shiny ball whose track sits on its highlights, off its middle. The circle fitted to the "
+            "outline stays within 15% of the size you marked, and follows the edge where the ball is darker (or "
+            "brighter) than what is around it, not the highlights. Mark the ball's outline tightly. It includes "
+            "finding the centre from the round edge."),
     "blur": ("Correct for motion blur",
              "A fast ball is smeared along its path, and the selection drifts off it. Where the ball is fast "
              "enough, this looks for its smeared outline, whose middle is where the ball was halfway through "
@@ -67,14 +76,16 @@ class Number:
     low: float
     high: float
     step: float
+    zero: str = ""       # What 0 is called, when it has a meaning of its own
 
 
 NUMBERS = {
     "blur_shutter": Number("blur", "Shutter open (share of each frame)",
                            "How long the camera's shutter is open, as a share of the time between frames: exposure "
-                           "time times frame rate. 0.5 is usual; in dim light a phone's is nearer 1. If the "
-                           "selection trails or leads the smear, change this first.",
-                           "blur_shutter", 0.5, 0.05, 1.0, 0.05),
+                           "time times frame rate. In dim light a phone's is near 1. “Measure” reads it off the "
+                           "clip, from how far the fast ball is smeared; that needs “Keep the ball at its marked "
+                           "size” (without it, or with too few fast and slow frames, it stands for 0.5).",
+                           "blur_shutter", 0.0, 0.0, 1.0, 0.05, "Measure"),
     "blur_min_px": Number("blur", "Correct smears longer than (px)",
                           "Frames where the ball moves less than this while the shutter is open are tracked "
                           "as usual. Lower corrects slower motion too; higher only the fastest.",
@@ -86,20 +97,20 @@ METHODS = [
            "Reads the clip, finds candidates in every frame, and picks the path that fits the motion "
            "over the whole clip. Gets through covers, look-alikes and dirty lenses. Slower; the path "
            "shown while it reads is its best so far, and can still change.",
-           "offline", False, ("background", "physics", "centre", "blur"),
+           "offline", False, ("background", "physics", "centre", "rim", "blur"),
            {"background": True, "physics": True, "centre": True}),
     Method("blob_background", "Blob tracker with still background (live)",
            "Follows the ball frame by frame as a round blob, after taking away what does not move. "
            "Fast, and best on real footage so far; can lose the ball behind a long cover.",
-           "blob", True, ("background", "physics", "centre", "blur"),
+           "blob", True, ("background", "physics", "centre", "rim", "blur"),
            {"background": True, "physics": False, "centre": True}),
     Method("blob", "Blob tracker (live)",
            "The same, on the picture as it is. For a moving camera.",
-           "blob", True, ("physics", "centre", "blur"), {"physics": False, "centre": True}),
+           "blob", True, ("physics", "centre", "rim", "blur"), {"physics": False, "centre": True}),
     Method("nanotrack", "NanoTrack neural model (live)",
            "A small neural network that follows any object's look (not only balls). The method used "
            "so far; it struggles with small shiny balls, dirt and covers.",
-           "nanotrack", True),
+           "nanotrack", True, ("centre", "rim", "blur")),
 ]
 BY_KEY = {m.key: m for m in METHODS}
 DEFAULT = "offline"
@@ -117,7 +128,9 @@ def engine_settings(method: Method, options: dict) -> dict:
         values["blur_correction"] = True
         for name, number in NUMBERS.items():
             values[number.setting] = float(options.get(name, number.default))
-    if on.get("centre") or on.get("blur"):
+    if on.get("rim"):
+        values["ring_rim"] = True
+    if on.get("centre") or on.get("rim") or on.get("blur"):
         values["selection_offset"] = True
         values["ring_centre"] = True
     return values
@@ -165,6 +178,7 @@ class TrackDialog(QDialog):
                     spin.setRange(number.low, number.high)
                     spin.setSingleStep(number.step)
                     spin.setDecimals(2 if number.step < 0.1 else 1)
+                    spin.setSpecialValueText(number.zero)   # Shown at its least value, when not empty
                     for widget in (text, spin):
                         widget.setToolTip(number.tip)
                     spin.valueChanged.connect(lambda value, k=name: self._set(k, value))

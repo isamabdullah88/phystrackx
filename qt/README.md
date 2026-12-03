@@ -87,7 +87,8 @@ A window with a left sidebar of buttons, the video view, and a seek bar.
   fits a circle to the ball's outline on every frame (the parent's `ringfit.py`), as a shiny ball's
   highlights, smeared by motion blur, pull a blob centre 1-3 px aside. The whole-clip method shows its
   best path so far while it reads (it can still change), and reads the next frame on a second
-  thread while it works on the current one.
+  thread while it works on the current one. NanoTrack has the centre, marked-size and blur options
+  too: its live boxes are refined by the same fit once the run ends.
 - **Playback of a track**: a dot marks each object's tracked centre on the frame shown, and the
   trail is bright up to it, so playing or scrubbing shows the track against the ball in the picture.
 - **Saving asks nothing**: Save Project, Export Data and a plot's Save (the button or the toolbar's)
@@ -106,9 +107,23 @@ A window with a left sidebar of buttons, the video view, and a seek bar.
   asks for one this way first (one click, on that frame).
 - **Follow** (O) keeps the selected object in the middle of the view; **Show Trail** (L) shows or hides its
   trail; **Hide Sidebar** (B) hides the panels on the right.
+- **Keep the ball at its marked size** (Track's options, off by default): the centre fit for small shiny balls. The
+  older fit ("Find the centre from the ball's round edge") shrinks onto the highlights (7.8 px for a ball marked at
+  12.5) and stays 1-5 px off. This one keeps within 15 % of the marked size, and follows the edge where the ball is
+  darker (or brighter) than its surroundings all round. On seven of the lab's trials its median offset from the
+  ball's outline is 0-1.5 px, from 1-5.5 px (`experiments/rigid/ringfit.py`).
 - **Correct for motion blur** (Track's options, off by default): on fast frames it looks for the outline of the
   ball smeared by its own speed, whose middle is mid-exposure. Its two numbers are the share of each frame
-  the shutter is open and the shortest smear to correct. Tried on drawn clips only (`tests/test_features.py`).
+  the shutter is open and the shortest smear to correct. With the marked-size fit the shutter can be
+  **measured** from the clip (the default, "Measure"): the ball's sharp picture from slow frames, smeared by
+  each share, against the fast frames. The lab's clips measure 0.9-1.0. It finds a known shutter (0.3-1.0) on
+  six of seven trials, and on drawn clips (`tests/test_features.py`). Without the marked-size fit, Measure is 0.5.
+- **Frame Strip** (H, in the sidebar): the same part of the picture at evenly spaced frames, side by side in one
+  image, so the motion draws its own graph (a ball in a tube draws its damped oscillation). It crops to the
+  selected object's motion (or a part set by hand), and opens on as many swings as the pictures show clearly.
+  Set the frames, the number of pictures, the layout, the size, the gap, labels (frame or time), the object's
+  outline and a line through its centres; the look is kept between runs. Save Image puts a PNG next to the video;
+  Copy puts it on the clipboard.
 - **The right sidebar** can be dragged narrow by its edge; let go of at the window's right side, it is hidden, and
   Hide/Show Sidebar (B) brings it back as wide as it was.
 - **Settings, Display page**: the opacity and colour of the trails, the objects' outlines, the axes and the ruler,

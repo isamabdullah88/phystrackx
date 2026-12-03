@@ -142,7 +142,7 @@ class TrackJob(QObject):
     # --- Live: a position per frame as it goes -----------------------------------------------------
     def _live(self, reader, trackers, centres, share=(0.0, 1.0)) -> bool:
         """Runs the frame-by-frame trackers over the range, filling `share` of the progress.
-        `centres` (blob tracker) collects each object's sub-pixel centre per frame. False if stopped."""
+        `centres`, if given, collects each object's centre per frame (NaN where lost). False if stopped."""
         self.tracked.emit(self.start, list(self.boxes))
         lo, hi = share
         shown_at = 0.0
@@ -154,17 +154,19 @@ class TrackJob(QObject):
             found = []
             for k, tracker in enumerate(trackers):
                 ok, rect = tracker.update_tracker(frame)
-                if ok and centres is not None:
+                _, _, w, h = self.boxes[k]
+                if not ok:
+                    found.append(None)
+                    continue
+                if hasattr(tracker, "centre"):   # The blob tracker's sub-pixel centre
                     cx, cy = tracker.centre
-                    _, _, w, h = self.boxes[k]
-                    centres[k][index - self.start] = (cx, cy)
-                    found.append((cx - w / 2, cy - h / 2, w, h))
                 else:
                     # NanoTrack's own box grows and shrinks with its guess of the object's size, which
                     # moved its centre about: the marked size is kept, around its box's centre
-                    _, _, w, h = self.boxes[k]
-                    found.append((rect.xmin + (rect.width - w) / 2, rect.ymin + (rect.height - h) / 2, w, h)
-                                 if ok else None)
+                    cx, cy = rect.xmin + rect.width / 2, rect.ymin + rect.height / 2
+                if centres is not None:
+                    centres[k][index - self.start] = (cx, cy)
+                found.append((cx - w / 2, cy - h / 2, w, h))
             self.tracked.emit(index, found)
             self._progress("Tracking", index, lo + (hi - lo) * (index - self.start) / max(1, self.end - self.start))
             # The view draws the tracker's own frames, so the UI thread never decodes during a run
@@ -182,7 +184,16 @@ class TrackJob(QObject):
             tracker = MLTracker("nanotrack")
             tracker.initialize_tracker(first, PixelRect(int(x), int(y), int(w), int(h)))
             trackers.append(tracker)
-        return self._live(reader, trackers, None)
+        if not self.settings.get("ring_centre"):
+            return self._live(reader, trackers, None)
+        # The centre options: its track moved to the ball's outline afterwards, as the blob tracker's
+        centres = [np.full((self.end - self.start + 1, 2), np.nan) for _ in trackers]
+        for k, (x, y, w, h) in enumerate(self.boxes):
+            centres[k][0] = (x + w / 2, y + h / 2)
+        if not self._live(reader, trackers, centres, (0.0, 0.9)):
+            return False
+        self._refine(centres, reader, None, True)
+        return True
 
     def _live_blob(self, reader) -> bool:
         blob = import_light("experiments.rigid.blobtracker")
@@ -232,7 +243,8 @@ class TrackJob(QObject):
                                    0.9 + 0.1 * (k + i / max(1, n)) / len(centres))
                 fixed, _, _ = ringfit.ring_refine(frames, fixed, status, max(w, h) / 2.0, background,
                                                   physics.MEASURED, report,
-                                                  ringfit.blur_settings(self.settings), physics.LOST)
+                                                  ringfit.blur_settings(self.settings), physics.LOST,
+                                                  rim=bool(self.settings.get("ring_rim")))
             if self.settings.get("physics"):
                 fixed, status = physics.refine(fixed, status, max(w, h) / 2.0)
             results.append((fixed, status))
